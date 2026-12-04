@@ -23,3 +23,24 @@ jobs:
   # The gate itself lives in gate.yml, shared with release.yml.
   test:
     uses: ./.github/workflows/gate.yml
+
+  # Merges a Dependabot patch update after the gate passes. Branch protection
+  # is off, so this job waits for the gate, not GitHub auto-merge. The merge
+  # names the tested commit, so a later push to the branch stops it.
+  dependabot-merge:
+    needs: test
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - id: meta
+        uses: dependabot/fetch-metadata@21025c705c08248db411dc16f3619e6b5f9ea21a # v2.5.0
+      - name: Merge a patch update
+        if: steps.meta.outputs.update-type == 'version-update:semver-patch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: gh pr merge "$PR_URL" --squash --match-head-commit "$HEAD_SHA"
