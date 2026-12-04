@@ -1,0 +1,31 @@
+# Weekly dependency updates. ci.yml merges a patch update once the gate
+# passes. Minor and major updates wait for a person.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    # A new release waits a week first. A hijacked crate is usually caught
+    # and yanked within days. Security updates do not wait.
+    cooldown:
+      default-days: 7
+    groups:
+      cargo-patch:
+        update-types: [patch]
+      cargo-minor:
+        update-types: [minor]
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+    cooldown:
+      default-days: 7
+    groups:
+      actions-patch:
+        update-types: [patch]
+      actions-minor:
+        update-types: [minor]
