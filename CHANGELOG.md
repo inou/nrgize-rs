@@ -8,6 +8,11 @@ The full release notes for each tag live in [`docs/releases/`](docs/releases/).
 
 ## [Unreleased]
 
+### Added
+
+- Pin the attached Bunny volume instance and region before changing images. Optionally require a data marker after rollout.
+- Automate local Onrush SQLite backups, migration rehearsal and restore to a fresh file with `std/sqlite`.
+
 ### Documentation
 
 - The install instructions now cover mise: `mise use --pin github:inou/nrgize-rs`.

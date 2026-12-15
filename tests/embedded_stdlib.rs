@@ -91,3 +91,34 @@ fn nrg_rollback_uses_the_embedded_stdlib() {
         .success()
         .stdout(predicates::str::contains("pull 'ghcr.io/org/app:v1'"));
 }
+
+#[test]
+fn sqlite_dry_run_plans_backup_rehearsal_and_restore_without_touching_files() {
+    let dir = tempfile::tempdir().unwrap();
+    project(
+        dir.path(),
+        r#"import "std/sqlite" as s;
+        s::backup("my backup.db");
+        s::restore("my backup.db", "copy.db");"#,
+    );
+    let output = Command::cargo_bin("nrg")
+        .unwrap()
+        .current_dir(dir.path())
+        .args(["exec", "--dry-run"])
+        .output()
+        .unwrap();
+    let plan = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{plan}");
+    for op in ["backup", "rehearse", "restore"] {
+        assert!(
+            plan.contains(&format!("rush db {op} 'my backup.db'")),
+            "{plan}"
+        );
+    }
+    assert!(!dir.path().join("my backup.db").exists());
+    assert!(!dir.path().join("copy.db").exists());
+}
