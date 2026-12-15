@@ -16,6 +16,8 @@ flowchart LR
     R -- pull --> D
 ```
 
+See the [Bunny volume checks](docs/stdlib.md#protecting-a-persistent-volume) and [SQLite backup and restore tasks](docs/stdlib.md#stdsqlite) for stateful deployments.
+
 ## Installation
 
 Install the latest release with the script:

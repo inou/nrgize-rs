@@ -128,6 +128,66 @@ fn app_config(cfg) {
     from_json(r.body)
 }
 
+// A template can keep its name when Bunny creates a new volume in a new
+// region. Pin the physical instance as well as the path and region.
+fn check_volume(cfg) {
+    if !cfg.contains("expected_volume") { throw "Missing expected_volume"; }
+    checked_container(cfg);
+}
+
+private fn checked_container(cfg) {
+    let app = app_config(cfg);
+    let c = find_container(app, cfg.container);
+    if !cfg.contains("expected_volume") { return c; }
+    let v = cfg.expected_volume;
+    for key in ["name", "path", "region_id", "instance_id"] {
+        if type_of(v[key]) != "string" || v[key] == "" { throw "expected_volume requires " + key; }
+    }
+    let regions = app.regionSettings;
+    if regions.requiredRegionIds != [v.region_id] ||
+       (regions.contains("allowedRegionIds") && regions.allowedRegionIds != () &&
+        regions.allowedRegionIds != [] && regions.allowedRegionIds != [v.region_id]) {
+        throw "Bunny region changed. A new region can have an empty volume. Verify migration before deploying.";
+    }
+    if app.autoScaling.min != 1 || app.autoScaling.max != 1 {
+        throw "A pinned volume needs one replica";
+    }
+    let mounts = c.volumeMounts.filter(|m| m.name == v.name && m.mountPath == v.path);
+    if mounts.len() != 1 { throw "Expected Bunny volume mount is missing"; }
+    let r = http_get(base_url(cfg) + "/mc/apps/" + cfg.app_id + "/volumes", auth_headers(cfg.api_key));
+    if r.status != 200 { throw "Bunny volume lookup failed (HTTP " + r.status + ")"; }
+    let matches = from_json(r.body).items.filter(|item| item.name == v.name);
+    if matches.len() != 1 { throw "Bunny volume name missing or ambiguous"; }
+    let attached = matches[0].volumeInstances.filter(|item| item.status == "attached");
+    if attached.len() != 1 || attached[0].id != v.instance_id ||
+       attached[0].region != v.region_id || !(c.id in attached[0].attachedContainers) {
+        throw "Bunny volume instance changed or detached. Check the database before deploying.";
+    }
+    c
+}
+
+private fn validate_probe(cfg) {
+    if !cfg.contains("data_probe") { return; }
+    let probe = cfg.data_probe;
+    if type_of(probe.expected) != "string" || probe.expected == "" ||
+       (!probe.url.starts_with("https://") && !probe.url.starts_with("http://127.0.0.1:")) {
+        throw "data_probe needs an HTTPS url and a nonempty expected response";
+    }
+}
+
+// Ask the application for a non-sensitive marker derived from its database.
+// Keep the response and any private authorization header out of diagnostics.
+private fn data_ready(cfg) {
+    if !cfg.contains("data_probe") { return true; }
+    let probe = cfg.data_probe;
+    let headers = #{};
+    if probe.contains("authorization") { headers.Authorization = reveal(probe.authorization); }
+    let r = http_get(probe.url, headers);
+    let body = r.body;
+    body.trim();
+    r.status == 200 && body == probe.expected
+}
+
 // find_container(app_config, container_name) -> map — locate a container by name. Throws if zero
 // or more than one container matches (mirroring Bunny's own GitHub Action's two distinct failure
 // cases for the same lookup), or if the response doesn't even have the expected shape (a raw
@@ -166,7 +226,7 @@ private fn container_image_tag(container) {
 
 // current_image_tag(cfg) -> string — convenience read. cfg: #{app_id, api_key, container}.
 fn current_image_tag(cfg) {
-    let container = find_container(app_config(cfg), cfg.container);
+    let container = checked_container(cfg);
     container_image_tag(container)
 }
 
@@ -256,7 +316,8 @@ private fn snapshot_current_tag(app_id, container_name, container, cfg) {
 // single snapshotted .prev — this module inherits the same, deliberate scope).
 fn deploy_app(cfg) {
     reject_scale_region_keys(cfg, "bunny::deploy_app");
-    let container = find_container(app_config(cfg), cfg.container);
+    validate_probe(cfg);
+    let container = checked_container(cfg);
     let image_name = if cfg.contains("image_name") { cfg.image_name } else { "" };
     let image_digest = if cfg.contains("image_digest") { cfg.image_digest } else { "" };
     let response = patch_container(cfg, container.id, cfg.image_tag, image_name, image_digest);
@@ -278,7 +339,7 @@ fn rollback_app(cfg) {
         throw "bunny::rollback_app: no previous image recorded for app \"" + cfg.app_id +
               "\" container \"" + cfg.container + "\" — nothing to roll back to.";
     }
-    let container = find_container(app_config(cfg), cfg.container);
+    let container = checked_container(cfg);
     if has_state(prev_key(cfg.app_id, cfg.container) + "_identity") {
         let prior = from_json(state_get(prev_key(cfg.app_id, cfg.container) + "_identity"));
         let body = #{id: container.id, imageTag: prior.imageTag,
@@ -296,6 +357,7 @@ fn rollback_app(cfg) {
 // observe, since patch_container's own PATCH never really ran under --dry-run. Live: polls
 // current_image_tag until it matches cfg.image_tag; throws after exhaustion.
 fn wait_for_image(cfg) {
+    validate_probe(cfg);
     let attempts = if cfg.contains("attempts") { cfg.attempts } else { 30 };
     let interval = if cfg.contains("interval") { cfg.interval } else { 2 };
 
@@ -312,7 +374,7 @@ fn wait_for_image(cfg) {
     let last = ();
     for i in 0..attempts {
         last = current_image_tag(cfg);
-        if last == cfg.image_tag {
+        if last == cfg.image_tag && data_ready(cfg) {
             print("  bunny: \"" + cfg.container + "\" now reports image \"" + last + "\" (" +
                   (i + 1) + "/" + attempts + ")");
             return;
@@ -322,6 +384,7 @@ fn wait_for_image(cfg) {
         }
     }
 
+    if last == cfg.image_tag { throw "Bunny application data probe did not match"; }
     throw "bunny::wait_for_image: \"" + cfg.container + "\" never reported image \"" +
           cfg.image_tag + "\" after " + attempts + " attempts (last seen: \"" + last + "\").";
 }
@@ -535,6 +598,10 @@ private fn target_cfg(target, cfg) {
     // overrides a tag, each target's own image_tag would be silently ignored fleet-wide — exactly
     // the class of footgun already handled for patch_container's own cfg-reuse
     // path. Unconditionally clearing before the target-specific check closes it here too.
+    for key in ["expected_volume", "data_probe"] {
+        if target.contains(key) { c[key] = target[key]; }
+    }
+    validate_probe(c);
     c.remove("image_name");
     c.remove("image_digest");
     if target.contains("image_name") { c.image_name = target.image_name; }
@@ -600,7 +667,7 @@ private fn deploy_one_target_verified(target, cfg) {
     let error = "";
     try {
         if cfg.contains("require_version_health") && cfg.require_version_health && !target.contains("health_url") { throw "Version-aware rollout requires health_url"; }
-        let previous = find_container(app_config(tc), tc.container);
+        let previous = checked_container(tc);
         patch_container(tc, previous.id, tc.image_tag, if tc.contains("image_name") { tc.image_name } else { "" }, if tc.contains("image_digest") { tc.image_digest } else { "" });
         let wait_cfg = tc;
         wait_cfg.attempts = fleet_health_attempts(cfg);
@@ -631,7 +698,7 @@ private fn deploy_batch(batch, cfg) {
     for target in batch {
         let tc = target_cfg(target, cfg);
         try {
-            let container = find_container(app_config(tc), tc.container);
+            let container = checked_container(tc);
             let image_name = if tc.contains("image_name") { tc.image_name } else { "" };
             let image_digest = if tc.contains("image_digest") { tc.image_digest } else { "" };
             let req = build_patch_request(tc, container.id, tc.image_tag, image_name, image_digest);

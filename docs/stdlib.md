@@ -38,6 +38,7 @@ Run it with `nrg run ship`, or add `--dry-run` to see the plan first.
 | `std/mise` | Install Erlang, Elixir and Node for one app with mise | none |
 | `std/notify` | Post to a webhook or to Slack | [Recipes](examples.md) |
 | `std/contracts` | Declare the steps and checks for `nrg rehearse` | [Testing a deploy](rehearsal.md) |
+| `std/sqlite` | Back up and rehearse a local Onrush database | none |
 | `std/bunny` | Deploy to Bunny Magic Containers over its API | none |
 
 ## Rules that apply everywhere
@@ -579,6 +580,32 @@ No commands ran. Use --execute for trusted local commands; --faults enables decl
 
 A step is a map: `name`, `run`, and optionally `expect_exit` (default `0`), `timeout_secs` (default `60`, from `1` to `3600`) and `stdin`.
 
+## std/sqlite
+
+Run these tasks where the database file and the Onrush app are mounted.
+The app needs a migrations directory for rehearsal. Install `rush` on PATH and set `DATABASE_URL` to the live SQLite file. The
+destination directory must already exist and should be on independent storage.
+
+```rhai
+import "std/sqlite" as sqlite;
+fn backup(snapshot) { sqlite::backup(snapshot); }
+fn restore(snapshot, copy) { sqlite::restore(snapshot, copy); }
+```
+
+For example, schedule this command daily in the app owner's crontab with
+PATH and DATABASE_URL configured. Alert on a nonzero exit.
+
+```sh
+15 2 * * * cd /srv/app && nrg run backup "/backups/app-$(date -u +\%Y\%m\%d).db"
+```
+
+Backup uses the SQLite backup API. It then applies the app migrations to a
+temporary copy and checks integrity and foreign keys. A failed rehearsal
+leaves the snapshot for inspection. Run `nrg run restore /backups/app-20261215.db /tmp/trial.db`
+to create an independent verified copy. Neither task overwrites an existing
+file. This task needs filesystem access. The Bunny control API alone cannot
+read a container's SQLite file.
+
 ## std/bunny
 
 A second deploy target: [Bunny Magic Containers](https://bunny.net/magic-containers/), a hosted container service with no SSH. These functions call Bunny's REST API with `http_get`, `http_post`, `http_patch`, `http_patch_all` and `http_delete`. Most functions take one `cfg` map. `find_container` and `deploy_fleet` take the arguments shown in the table.
@@ -598,6 +625,7 @@ fn back() {
 
 | Signature | What it does |
 | --- | --- |
+| `check_volume(cfg)` | Check the pinned storage instance, mount, replica count and region without deploying. |
 | `deploy_app(cfg)` | Point one container at a new image tag. Saves the old tag as `bunny.<app_id>.<container>.prev`. |
 | `rollback_app(cfg)` | Point the container back at the saved image: the tag, plus the name and digest when they were recorded. Throws if nothing was saved. |
 | `wait_for_image(cfg)` | Poll until the container reports `image_tag`. Skipped in a dry run. |
@@ -617,6 +645,29 @@ fn back() {
 | `image_name`, `image_digest` | `deploy_app` | Optional image name and digest to send with the tag. |
 | `attempts`, `interval` | `wait_for_image` | Tries (default `30`) and seconds between them (default `2`). |
 | `base_url` | all | API host. Default `https://api.bunny.net`. |
+
+### Protecting a persistent volume
+
+Set these optional keys on the app config, or on individual fleet targets.
+
+```rhai
+cfg.expected_volume = #{ name: "data", path: "/data", region_id: "PL", instance_id: "verified-instance-id" };
+cfg.data_probe = #{ url: "https://app.example/ready/data", expected: "initialized" };
+bunny::check_volume(cfg);
+bunny::deploy_app(cfg);
+bunny::wait_for_image(cfg);
+```
+
+Record the attached instance ID from the app's volume list after verifying the
+database. A move to another region can create an empty volume with the same
+name. A mismatch stops the image change, including rollback and fleet updates.
+After a planned move, restore and verify data before updating the pin.
+
+The application should return a non-sensitive marker only after reading an
+expected database record. Disable response caching. The image wait checks for
+HTTP 200 and the exact marker after trimming whitespace. Set
+`cfg.data_probe.authorization = secret("PROBE_AUTHORIZATION")` for a protected URL.
+A dry run skips this post-deploy check.
 
 `deploy_fleet(targets, cfg)` takes a list of target maps. Each needs `app_id`, `container` and `image_tag`. It also accepts `image_name`, `image_digest`, `health_url` (checked after the deploy) and `base_url`. Its `cfg` takes `api_key`, plus these options:
 

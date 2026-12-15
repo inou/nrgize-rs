@@ -2053,3 +2053,56 @@ fn audit_revision_gate_rejects_health_from_the_previous_version() {
     ));
     assert!(ok, "{out}");
 }
+
+fn body_response(body: &str) -> &'static str {
+    Box::leak(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",body.len(),body).into_boxed_str())
+}
+
+#[test]
+fn pinned_instance_stops_region_or_volume_replacement_before_patch() {
+    let app = r#"{"id":"app1","autoScaling":{"min":1,"max":1},"regionSettings":{"requiredRegionIds":["PL"]},"containerTemplates":[{"name":"web","imageTag":"old","id":"c","volumeMounts":[{"name":"data","mountPath":"/data"}]}]}"#;
+    let volumes = r#"{"items":[{"name":"data","volumeInstances":[{"id":"a","attachedContainers":["c"],"status":"attached","region":"PL"}]}]}"#;
+    for (region, id, expected) in [
+        ("DE", "a", "region changed"),
+        ("PL", "b", "instance changed"),
+        ("PL", "a", ""),
+    ] {
+        let (addr, rx) = spawn_bunny_responder(vec![
+            body_response(app),
+            body_response(volumes),
+            patch_ok_response(),
+        ]);
+        let (ok, out) = run_live(&format!(
+            r#"
+            import "std/bunny" as b;
+            b::deploy_app(#{{app_id:"app1",container:"web",image_tag:"new",base_url:"http://{addr}",api_key:"testkey",
+                expected_volume:#{{name:"data",path:"/data",region_id:"{region}",instance_id:"{id}"}}}});
+        "#
+        ));
+        assert_eq!(ok, expected.is_empty(), "{out}");
+        assert!(out.contains(expected), "{out}");
+        let requests: Vec<_> = rx.try_iter().collect();
+        assert_eq!(requests.iter().any(|r| r.starts_with("PATCH ")), ok);
+    }
+}
+
+#[test]
+fn data_probe_requires_a_matching_body_even_when_the_image_and_http_status_match() {
+    for (response, expected) in [("seeded\n", true), ("unrelated private data", false)] {
+        let (addr, _rx) = spawn_bunny_responder(vec![
+            Box::leak(
+                app_config_response(r#"{"name":"web","imageTag":"new","id":"c"}"#).into_boxed_str(),
+            ),
+            body_response(response),
+        ]);
+        let (ok, out) = run_live(&format!(
+            r#"
+            import "std/bunny" as b;
+            b::wait_for_image(#{{app_id:"app1",container:"web",image_tag:"new",base_url:"http://{addr}",api_key:"testkey",attempts:1,
+                data_probe:#{{url:"http://{addr}/data",expected:"seeded"}}}});
+        "#
+        ));
+        assert_eq!(ok, expected, "{out}");
+        assert!(!out.contains("unrelated private data"));
+    }
+}
