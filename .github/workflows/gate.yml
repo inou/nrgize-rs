@@ -28,7 +28,7 @@ jobs:
         run: rustup component add clippy rustfmt
 
       - name: Cache cargo registry and target
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: |
             ~/.cargo/registry
@@ -65,7 +65,7 @@ jobs:
       # of cargo-audit itself on every routine dependency bump.
       - name: Cache cargo-audit binary
         id: cache-cargo-audit
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/.cargo/bin/cargo-audit
           key: ${{ runner.os }}-cargo-audit-${{ env.CARGO_AUDIT_VERSION }}
