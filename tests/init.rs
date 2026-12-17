@@ -83,40 +83,90 @@ fn init_template_scaffolds_a_framework_starter_using_the_embedded_stdlib() {
     }
 }
 
+#[cfg(unix)]
 #[test]
-fn init_template_rails_actually_runs() {
-    // Prove the scaffolded file runs as written, in a directory with no other files.
-    let dir = tempfile::tempdir().unwrap();
-    fs::create_dir_all(dir.path().join(".energize")).unwrap();
+fn framework_starters_plan_deployments_with_private_accessories() {
+    use std::os::unix::fs::PermissionsExt;
+    for (template, migration, port) in [
+        ("rails", "bin/rails db:migrate", 5432),
+        ("django", "python manage.py migrate --noinput", 5432),
+        ("laravel", "php artisan migrate --force", 3306),
+        ("phoenix", "bin/migrate", 5432),
+        ("nextjs", "", 5432),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let ssh = dir.path().join("ssh");
+        fs::write(&ssh, "#!/bin/sh\necho false\n").unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        Command::cargo_bin("nrg")
+            .unwrap()
+            .current_dir(dir.path())
+            .args(["init", "--template", template])
+            .assert()
+            .success();
 
-    Command::cargo_bin("nrg")
-        .unwrap()
-        .current_dir(dir.path())
-        .args(["init", "--template", "rails"])
-        .assert()
-        .success();
+        // The plan deliberately hides the env file. Check its values via the
+        // in-memory deployment config without printing them or writing state.
+        let env_check = match template {
+            "laravel" => {
+                r#"cfg.DB_CONNECTION == "mysql" && cfg.DB_URL == reveal(secret("DATABASE_URL"))"#
+            }
+            "django" => r#"cfg.ALLOWED_HOSTS == "myapp.example.com,localhost""#,
+            "phoenix" => r#"cfg.PHX_HOST == deployed.domain"#,
+            _ => r#"cfg.DATABASE_URL != ()"#,
+        };
+        let file = dir.path().join("Energize.rhai");
+        let starter = fs::read_to_string(&file).unwrap();
+        fs::write(
+            file,
+            format!(
+                r#"{starter}
+let deployed = from_json(state_get("myapp.config"));
+let cfg = deployed.envs;
+if !({env_check}) {{ throw "incorrect {template} environment"; }}
+"#
+            ),
+        )
+        .unwrap();
 
-    let out = Command::cargo_bin("nrg")
-        .unwrap()
-        .current_dir(dir.path())
-        .env("DEPLOY_TAG", "v1.2.3")
-        .env("NRG_SECRET_REGISTRY_PASSWORD", "ghp_tokenvalue123")
-        .env("NRG_SECRET_DATABASE_URL", "postgres://u:secretpw@db/x")
-        .env("NRG_SECRET_SECRET_KEY_BASE", "keybasevalue123")
-        .env("NRG_SECRET_DB_PASSWORD", "dbpassvalue123")
-        .arg("exec")
-        .arg("--dry-run")
-        .arg("Energize.rhai")
-        .assert()
-        .success()
-        .get_output()
-        .clone();
-    let plan = String::from_utf8_lossy(&out.stdout);
-
-    assert!(
-        plan.contains("docker run --rm") && plan.contains("bin/rails db:migrate"),
-        "the templated rails starter must run its migration in a throwaway new-image container:\n{plan}"
-    );
+        let mut cmd = Command::cargo_bin("nrg").unwrap();
+        cmd.current_dir(dir.path())
+            .env_clear()
+            .env("HOME", dir.path().join("home"))
+            .env("PATH", dir.path())
+            .env("DEPLOY_TAG", "v1.2.3")
+            .env("DATABASE_URL", "postgres://u:secretpw@db/x")
+            .args(["exec", "--dry-run"]);
+        for key in [
+            "REGISTRY_PASSWORD",
+            "DATABASE_URL",
+            "DB_PASSWORD",
+            "SECRET_KEY_BASE",
+            "DJANGO_SECRET_KEY",
+            "APP_KEY",
+            "DB_ROOT_PASSWORD",
+        ] {
+            cmd.env(format!("NRG_SECRET_{key}"), format!("secretpw-{key}"));
+        }
+        let output = cmd.assert().success().get_output().clone();
+        let plan = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            plan.contains(&format!("10.0.0.3:{port}:{port}")),
+            "{template}: {plan}"
+        );
+        assert!(plan.contains("myapp.example.com"), "{template}: {plan}");
+        assert!(
+            !plan.contains("secretpw") && !plan.contains("probe failed"),
+            "{template}: {plan}"
+        );
+        if !migration.is_empty() {
+            assert!(
+                plan.lines()
+                    .any(|l| l.contains("docker run --rm") && l.contains(migration)),
+                "{template}: missing migration in the new image\n{plan}"
+            );
+        }
+    }
 }
 
 #[test]

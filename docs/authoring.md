@@ -26,7 +26,7 @@ fn status() {
 
 fn restart(service) {
     for host in global::HOSTS {
-        ssh_exec(host, `systemctl restart ${service}`);
+        ssh_step(host, "Restart service", "systemctl restart -- " + sh_quote(service));
     }
 }
 ```
@@ -42,7 +42,7 @@ Functions:
 $ nrg run restart shop
 ```
 
-`nrg run restart shop` calls `restart("shop")`. On each host, nrg runs `systemctl restart shop` over SSH.
+`nrg run restart shop` calls `restart("shop")`. On each host, nrg runs `systemctl restart -- 'shop'` over SSH. The task stops on the first failed restart.
 
 - **Arguments are strings.** A task like `fn num(n) { print(parse_int(n) + 1); }` run as `nrg run num 4` receives the string `"4"`. Convert it with `parse_int(n)` when you need a number.
 - **An argument that starts with `-` goes after `--`.** Otherwise nrg reads it as its own flag: `nrg run num -- -5`.
@@ -198,7 +198,7 @@ fn ship() {
 }
 ```
 
-Leave the map out to get the defaults. Check whether a key is set with `contains`:
+Leave the map out to get the defaults. For public HTTPS, set `domain` in the map as shown in [Deploying containers](deploy.md#the-whole-thing-in-one-script). Check whether a key is set with `contains`:
 
 ```rhai
 fn demo() {
@@ -243,16 +243,16 @@ Any `throw` stops the run. nrg prints the error and exits with code 1.
 throw "health check failed";
 ```
 
-To undo earlier work when a later step fails, wrap the steps in `transaction(|| { ... })`. Right after each change, call `on_rollback(|| { ... })` with the code that undoes it.
+To undo earlier work when a later step fails, wrap the steps in `transaction(|| { ... })`. This example assumes `/srv/shop` exists and `VERSION.next` is reserved for this run on both hosts. Right after each change, call `on_rollback(|| { ... })` with the code that undoes it.
 
 ```rhai
 fn ship(version) {
     transaction(|| {
-        ssh_step("web1", "Write version", `echo ${version} > /srv/shop/VERSION`);
-        on_rollback(|| { ssh_exec("web1", "echo undo-A"); });
+        ssh_step("web1", "Stage version", "printf %s " + sh_quote(version) + " > /srv/shop/VERSION.next");
+        on_rollback(|| { ssh_step("web1", "Undo A", "rm -f /srv/shop/VERSION.next"); });
 
-        ssh_step("web2", "Write version", `echo ${version} > /srv/shop/VERSION`);
-        on_rollback(|| { ssh_exec("web2", "echo undo-B"); });
+        ssh_step("web2", "Stage version", "printf %s " + sh_quote(version) + " > /srv/shop/VERSION.next");
+        on_rollback(|| { ssh_step("web2", "Undo B", "rm -f /srv/shop/VERSION.next"); });
 
         throw "health check failed";
     });
@@ -291,13 +291,13 @@ $ echo $?
 Rules to know:
 
 - **Register the undo right after the change it undoes.** An undo you register later never runs if the script fails in between.
-- **Ctrl-C does the same unwind.** Ctrl-C stops the command that is running, then runs your registered undo code. A second Ctrl-C stops the undo that is running.
+- **Ctrl-C does the same unwind.** The first signal requests a stop and lets the transaction unwind. A blocking call may take time to return. A second signal can force an immediate exit and leave cleanup unfinished.
 - **A dry run records undo steps but never runs them.** The plan lists each one as `register compensation`.
 - **`deploy()` refuses to run inside your own transaction.** It has its own rollback. Call it at the top level of a task instead.
 
 Undo code that itself fails can leave a half-finished state. So can a change that has no undo registered. Keep undo code small and safe to run twice. More on this in [Safety and limits](safety.md).
 
-## Staging and production (--dest)
+## Staging and production
 
 Use `--dest` to run the same script against two environments.
 
@@ -325,7 +325,7 @@ fn hosts_for_dest() {
 }
 ```
 
-A name may use letters, digits, `-` and `_`.
+A name may use ASCII letters, digits, `-` and `_`.
 
 ## Rhai traps
 

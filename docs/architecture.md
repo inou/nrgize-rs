@@ -136,7 +136,7 @@ So each builtin falls in one of three groups:
 | Only reads | Runs for real. If a probe cannot run (`container_running`, `port_open`, ...), the plan notes it and the probe answers "absent" instead of throwing. | `ssh_probe`, `container_running`, `http_get`, `pick_port` |
 | Bookkeeping | Handled in memory | `state_set` and `state_get` (they use an in-memory copy of the state), `sleep` (skipped) |
 
-Nothing tracks what the plan would change. A read after a planned change still sees the host as it is now. The standard library checks `is_dry_run()` at the few places where that matters.
+The plan does not simulate changes on a host. State writes are visible inside the in-memory overlay. A read after a planned change still sees the host as it is now. The standard library checks `is_dry_run()` at the few places where that matters.
 
 Here is a small script and its plan. The `echo` and the state write are recorded, and `on_rollback` records that an undo step exists:
 
@@ -253,7 +253,7 @@ To use a secret you choose how: `sh_quote(s)` makes it safe as a shell argument,
 - error messages from `run_file` and `run_fn`
 - audit entries
 
-Redaction compares exact text. A secret you encode or hash before printing is not caught. See [Secrets](secrets.md).
+Redaction compares exact text. The `url_encode` builtin also registers the encoded form of a known secret. Other transformations can defeat redaction. See [Secrets](secrets.md).
 
 ## Exit codes
 
@@ -281,7 +281,9 @@ The first Ctrl-C does not exit. It stops the script with an error, the open `tra
 cargo test --test doc_drift
 ```
 
-`tests/doc_drift.rs` fails if a registered builtin is missing from `docs/builtins.md`, if a public function in `lib/*.rhai` or an embedded stdlib module is missing from the standard library docs, if a subcommand or flag is missing from `docs/cli.md`, if a flag shown on an `nrg` command in `docs/cli.md` does not exist, or if a relative link or anchor in the docs does not resolve.
+`tests/doc_drift.rs` fails if a registered builtin is missing from `docs/builtins.md`, if a public function in `lib/*.rhai` or an embedded stdlib module is missing from the standard library docs, if a subcommand or flag is missing from `docs/cli.md`, if a flag shown on an `nrg` command in the README or a guide does not exist, or if a relative link or anchor in the docs does not resolve.
+
+The same test target parses the Rhai snippets, previews first deployments against a fake SSH command and executes the documented rehearsal contracts in temporary directories.
 
 ## Next
 

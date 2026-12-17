@@ -1,5 +1,8 @@
 // Generic release directories: customize these hooks for your artifact and supervisor.
-// nrg run deploy <version> / nrg run rollback <version>
+// Stage the build in /srv/staged/myapp on the host. Run the service from /srv/myapp/current.
+// nrg run deploy v1 --dry-run   (preview)
+// nrg run deploy v1             (use a new version each time)
+// nrg run rollback v1           (after a later deploy)
 import "std/release" as release;
 
 fn config() {

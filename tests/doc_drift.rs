@@ -1,12 +1,13 @@
 //! Doc-drift regression test: docs must not silently fall behind the code.
 //!
-//! Five checks, each failing with the missing item and the file to edit:
+//! Checks for missing reference entries and broken examples:
 //!   a. every Rhai builtin registered in `src/engine/**` is documented in `docs/builtins.md`;
 //!   b. every public `lib/*.rhai` fn / embedded module is documented in `docs/stdlib.md`;
 //!   c. every subcommand and `--long-flag` in `nrg --help` is in `docs/cli.md`, and every flag on
 //!      an `nrg ...` invocation in `README.md` or any `docs/*.md` exists in the CLI;
 //!   d. relative markdown links and `#anchors` (GitHub slug rules) resolve;
 //!   e. every docs page has valid just-the-docs front matter (title, nav order, real parent).
+//!   f. Rhai snippets parse, first deploys produce a plan and local contracts run.
 
 use assert_cmd::Command;
 use std::collections::{BTreeMap, BTreeSet};
@@ -375,7 +376,7 @@ fn every_flag_on_an_nrg_invocation_in_docs_exists() {
     }
 }
 
-/// README.md plus every docs/*.md (the same walk as the link test), as (relative name, text).
+/// Check current flags only. Historical release notes document removed options too.
 fn markdown_files() -> Vec<(String, String)> {
     let mut paths = vec![root().join("README.md")];
     for e in fs::read_dir(root().join("docs")).unwrap().flatten() {
@@ -526,12 +527,7 @@ fn relative_markdown_links_and_anchors_resolve() {
         .iter()
         .map(|f| root().join(f))
         .collect();
-    // docs/*.md only; subdirectories (e.g. docs/releases) are not checked.
-    for e in fs::read_dir(root().join("docs")).unwrap().flatten() {
-        if e.path().extension().is_some_and(|x| x == "md") {
-            files.push(e.path());
-        }
-    }
+    walk(&root().join("docs"), "md", &mut files);
     let mut cache: BTreeMap<PathBuf, BTreeSet<String>> = BTreeMap::new();
     let mut checked = 0;
     for f in &files {
@@ -641,5 +637,110 @@ fn docs_pages_have_front_matter_and_valid_parents() {
             "{} needs `nav_exclude: true` in its front matter",
             f.display()
         );
+    }
+}
+
+// ---------------------------------------------------------------- f. examples
+
+fn rhai_examples(doc: &str) -> impl Iterator<Item = &str> {
+    doc.split("```rhai\n")
+        .skip(1)
+        .map(|block| block.split_once("\n```").expect("unclosed Rhai block").0)
+}
+
+#[test]
+fn documented_rhai_parses() {
+    // Match nrg tasks. Fragments can depend on definitions in the preceding example.
+    let mut engine = rhai::Engine::new();
+    engine.set_max_expr_depths(0, 0);
+    for (name, doc) in markdown_files() {
+        for script in rhai_examples(&doc) {
+            engine
+                .compile(script)
+                .unwrap_or_else(|e| panic!("{name}: {e}\n{script}"));
+        }
+    }
+}
+
+#[test]
+fn documented_rehearsals_run_in_an_empty_workspace() {
+    for name in ["docs/rehearsal.md", "docs/stdlib.md"] {
+        let doc = read(name);
+        let contract = rhai_examples(&doc)
+            .find(|s| s.contains("c::service("))
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("Rehearsal.rhai"), contract).unwrap();
+        Command::cargo_bin("nrg")
+            .unwrap()
+            .current_dir(dir.path())
+            .args(["rehearse", "--execute", "--faults"])
+            .assert()
+            .success()
+            .stdout(predicates::str::contains("repeat install / "))
+            .stdout(predicates::str::contains("cleanup / "));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn first_deploy_plans_match_the_guides() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    // Fresh hosts: docker inspect finds no running containers. Never use real SSH.
+    let ssh = dir.path().join("ssh");
+    fs::write(&ssh, "#!/bin/sh\necho false\n").unwrap();
+    fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    for name in [
+        "README.md",
+        "docs/index.md",
+        "docs/getting-started.md",
+        "docs/dry-run.md",
+        "docs/deploy.md",
+        "docs/cli.md",
+    ] {
+        let doc = read(name);
+        let script = rhai_examples(&doc)
+            .find(|s| s.contains("fn ship(tag)"))
+            .unwrap();
+        fs::write(dir.path().join("Energize.rhai"), script).unwrap();
+        let output = Command::cargo_bin("nrg")
+            .unwrap()
+            .current_dir(dir.path())
+            .env("PATH", dir.path())
+            .env("HOME", dir.path().join("home"))
+            .args(["run", "ship", "v1", "--dry-run"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let plan = String::from_utf8_lossy(&output.stdout);
+        for expected in [
+            "docker build",
+            "docker push",
+            "docker pull",
+            "shop.example.com",
+            "2 host(s). 0 executed.",
+        ] {
+            assert!(
+                plan.contains(expected),
+                "{name}: missing {expected}\n{plan}"
+            );
+        }
+        assert!(!plan.contains("probe failed"), "{name}: {plan}");
+        for summary in doc
+            .split("```console\n$ nrg run ship v1 --dry-run\n")
+            .skip(1)
+            .flat_map(|block| block.split("```").next().unwrap().lines())
+            .filter(|l| l.ends_with("action(s), 2 host(s). 0 executed."))
+        {
+            assert!(
+                plan.contains(summary),
+                "{name}: stale count {summary}\n{plan}"
+            );
+        }
     }
 }

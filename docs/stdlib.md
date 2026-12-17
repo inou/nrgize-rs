@@ -54,7 +54,7 @@ Under `--dry-run`, functions that change something are only recorded in the plan
 
 ## std/deploy
 
-Rolls a new image out to every host, one host at a time. If any host fails, the hosts already switched go back to the old container. This is the module most scripts need.
+Rolls a new image out to every host, one host at a time. If a host fails during rollout, nrg tries to restore the previous containers on hosts that already switched. See [recovery limits](safety.md#known-limits). This is the module most scripts need.
 
 ```rhai
 import "std/deploy" as deploy;
@@ -70,6 +70,8 @@ fn ship(tag) {
 fn back() { deploy::rollback(global::HOSTS, "shop"); }
 ```
 
+Run `nrg run back` only after a second successful deployment has recorded a previous image. A dry run leaves no rollback history.
+
 | Signature | What it does |
 | --- | --- |
 | `deploy(hosts, image, service, cfg)` | Build, push, pull, start the new container on each host, wait for it to be healthy, then switch Caddy to it. |
@@ -84,7 +86,7 @@ fn back() { deploy::rollback(global::HOSTS, "shop"); }
 | `accessory_stop(host, name)` | Stop the container but keep it and its volumes. Does nothing if it is already stopped. |
 | `run_post_deploy_hook(hosts, cmd)` | Run `cmd` on every host and return a list of `"host: error"` strings for the hosts where it failed. `deploy()` calls this for `post_deploy_cmd`; you rarely call it yourself. |
 
-`image` is the full reference, such as `ghcr.io/acme/shop:v1`. The tag (`v1`) is the version. An image with no tag has the version `latest`.
+`image` is the full reference, such as `ghcr.io/acme/shop:v1`. The tag (`v1`) is the version. An image with no tag has the version `latest`. Use a unique tag for each deployment that you might need to roll back.
 
 For every `deploy()` option (`container_port`, `envs`, `health_path`, `domain`, `pre_deploy`, `pre_deploy_version`, `pre_deploy_undo`, `keep_images`, and so on) see [Deploying containers: Options](deploy.md#options). `accessory_*` functions take `ports`, `envs`, `volumes`, `network` and `cmd`.
 
@@ -170,7 +172,7 @@ Do not name your own function `host` in a script that uses this module. It hides
 
 Every command also sees `NRG_RELEASE_DIR`, `NRG_CURRENT_LINK` and `NRG_PREVIOUS_RELEASE`.
 
-Only one deploy or rollback can run on a host at a time. If another one holds the lock, the second fails at once with `could not acquire deploy lock on web1`. It does not wait. See [Directory releases](directory-releases.md) for the full walkthrough.
+Only one deploy or rollback can run in a given release root on a host at a time. If another one holds the lock, the second fails at once with `could not acquire deploy lock on web1`. It does not wait. See [Directory releases](directory-releases.md) for the full walkthrough.
 
 ## std/release_recipes
 
@@ -321,11 +323,16 @@ Runs [Caddy](https://caddyserver.com/) in a container on each host and moves tra
 import "std/caddy" as caddy;
 
 fn maintenance(mode) {
-    caddy::proxy_maintenance("web1", "shop", mode == "on", #{ target: "localhost:13000" });
+    if mode != "on" && mode != "off" { throw "use on or off"; }
+    if !has_state("shop.target.web1") { throw "deploy shop first"; }
+    caddy::proxy_maintenance("web1", "shop", mode == "on", #{
+        target: state_get("shop.target.web1"),
+        health_path: "/up",
+    });
 }
 ```
 
-Run `nrg run maintenance on`, and later `nrg run maintenance off`.
+After deploying shop to web1, run `nrg run maintenance on`, and later `nrg run maintenance off`. Use the same destination and health path as the deploy.
 
 | Signature | What it does |
 | --- | --- |
@@ -445,7 +452,7 @@ import "std/runtime" as rt;
 
 fn ship(tag) {
     rt::set_runtime("podman");
-    deploy::deploy(["web1"], "ghcr.io/acme/shop:" + tag, "shop", #{ container_port: 3000 });
+    deploy::deploy(["web1"], "ghcr.io/acme/shop:" + tag, "shop", #{ container_port: 3000, domain: "shop.example.com" });
 }
 ```
 
@@ -534,24 +541,24 @@ The example needs `SLACK_WEBHOOK_URL` as a secret, the same way as `REGISTRY_PAS
 
 Writes down what `nrg rehearse` should run. These functions only build maps. They never run a command. See [Testing a deploy](rehearsal.md) for how to run a contract.
 
-Save this as `Rehearsal.rhai`. It is a contract file, not an `Energize.rhai`.
+Save this as `Rehearsal.rhai`. Run `nrg rehearse --execute` to try it in a temporary directory. To run a script stored beside the contract, refer to it through `$NRG_SOURCE`.
 
 ```rhai
 import "std/contracts" as c;
 
 c::service(#{
     name: "shop",
-    deploy: c::step("deploy", "sh ./rehearsal/deploy.sh"),
-    restart: c::step("restart", "sh ./rehearsal/restart.sh"),
-    checks: [c::step("responds", "sh ./rehearsal/check.sh")],
-    cleanup: [c::step("stop", "sh ./rehearsal/cleanup.sh")],
+    deploy: c::step("deploy", "printf v1 > current"),
+    restart: c::step("restart", "test -f current"),
+    checks: [c::step("check version", "grep -qx v1 current")],
+    cleanup: [c::step("stop", "rm -f current")],
 })
 ```
 
 ```console
 $ nrg rehearse Rehearsal.rhai
 first install / deploy: planned; execution-unverified (expected 0, actual unverified)
-first install / responds: planned; execution-unverified (expected 0, actual unverified)
+first install / check version: planned; execution-unverified (expected 0, actual unverified)
 ...
 Rehearsal 'shop': execution-unverified
 No commands ran. Use --execute for trusted local commands; --faults enables declared fault scenarios.
@@ -640,7 +647,7 @@ fn back() {
 | --- | --- | --- |
 | `app_id` | all except `create_app`, `deploy_fleet` | The Bunny app id. |
 | `api_key` | all | A `Secret` or a string. Sent as the `AccessKey` header. |
-| `container` | `deploy_app`, `rollback_app`, `wait_for_image`, `current_image_tag` | The container's name. |
+| `container` | `check_volume`, `deploy_app`, `rollback_app`, `wait_for_image`, `current_image_tag` | The container's name. |
 | `image_tag` | `deploy_app`, `wait_for_image` | The tag to run. |
 | `image_name`, `image_digest` | `deploy_app` | Optional image name and digest to send with the tag. |
 | `attempts`, `interval` | `wait_for_image` | Tries (default `30`) and seconds between them (default `2`). |
@@ -648,7 +655,7 @@ fn back() {
 
 ### Protecting a persistent volume
 
-Set these optional keys on the app config, or on individual fleet targets.
+Inside `ship` above, replace the two calls after `let cfg = ...;` with this block. Use the actual volume and data marker for your app. You can also set these keys on individual fleet targets.
 
 ```rhai
 cfg.expected_volume = #{ name: "data", path: "/data", region_id: "PL", instance_id: "verified-instance-id" };
@@ -660,7 +667,7 @@ bunny::wait_for_image(cfg);
 
 Record the attached instance ID from the app's volume list after verifying the
 database. A move to another region can create an empty volume with the same
-name. A mismatch stops the image change, including rollback and fleet updates.
+name. A mismatch stops the image change on calls that supply the pin. Pass the same `expected_volume` map to `rollback_app` in `back` to protect rollbacks too. The pin is not restored from the saved image.
 After a planned move, restore and verify data before updating the pin.
 
 The application should return a non-sensitive marker only after reading an

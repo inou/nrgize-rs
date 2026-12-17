@@ -67,7 +67,7 @@ Each machine has its own state lock, so it cannot see the other one. The deploy 
 
 ### State lock
 
-Each live `nrg run`, `exec`, `rollback`, `setup` or `remove` takes an exclusive lock on `.energize/state.lock` and holds it until the run ends. A second run in the same project waits and prints:
+Live script execution by `nrg run`, `exec`, `rollback` and `setup` takes an exclusive lock on `.energize/state.lock`. The lock lasts until the run ends. `nrg remove` tries the same lock, even for a preview, and fails immediately if it is busy. A second script run in the same project waits and prints the following message.
 
 ```
 Waiting for the state lock (another `nrg` run is in progress under <root>)...
@@ -83,7 +83,7 @@ After 120 seconds `nrg` gives up with an error that says another run appears to 
 
 A script that runs `nrg` inside itself does not deadlock. The inner `nrg` sees that an outer run in the same project is alive and reuses its lock.
 
-A dry run takes no lock and writes no files.
+A dry run takes no state lock and writes no project state. Commands supplied to `ssh_probe` or read-only preflight checks still run.
 
 The state lock only keeps `nrg` runs on one machine apart. It does not stop someone from editing `state.json` by hand.
 
@@ -135,6 +135,8 @@ If a service has more than one host in the state file, pass `--host`. `nrg` will
 To turn the deploy lock off for one call, set `skip_lock: true` in the config map you pass to `deploy()`:
 
 ```rhai
+import "std/deploy" as deploy;
+
 deploy::deploy(["web1", "web2"], "ghcr.io/acme/shop:v1", "shop", #{
     domain: "shop.example.com",
     skip_lock: true,
@@ -147,7 +149,7 @@ The lock has no expiry. `nrg` releases it when a deploy fails or you press Ctrl-
 
 ### Release lock
 
-`deploy()` from `std/release` (directory releases) takes a lock directory named `.nrg-release-lock` inside the release root on the host. It is released when the deploy or rollback finishes or fails. `nrg lock` does not manage it. If a crash leaves it behind, remove the directory with `ssh web1 rm -rf <root>/.nrg-release-lock`. See [Directory releases](directory-releases.md).
+`deploy()` from `std/release` (directory releases) takes a lock directory named `.nrg-release-lock` inside the release root on the host. It is released when the deploy or rollback finishes or fails. `nrg lock` does not manage it. After a crash, confirm the deploy has stopped and prevent other runs while you inspect the lock. For the shop example, check `ssh deploy@web1 cat /srv/shop/.nrg-release-lock/holder`. Only for a stale lock, remove that holder file and the empty lock directory with `ssh deploy@web1 'rm /srv/shop/.nrg-release-lock/holder && rmdir /srv/shop/.nrg-release-lock'`. See [Directory releases](directory-releases.md).
 
 ## State file
 
@@ -227,25 +229,29 @@ Passwords and env files travel over these connections, so `nrg` refuses to talk 
 
 ### Add host keys first
 
-On a new machine or CI runner, `known_hosts` is empty and the first connection fails. Add the key before you run `nrg`. Do not take it blindly from the network:
-
-```sh
-ssh-keyscan -H web1 >> ~/.ssh/known_hosts
-```
-
-Then check the fingerprint against the one the server reports about itself. Run this on the server itself, for example in your provider's web console:
+Get the host's Ed25519 fingerprint through a trusted channel, such as your provider's server console. Run this on the server.
 
 ```sh
 ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 ```
 
-and compare it with what you stored:
+On your machine, scan the server address into a temporary file. Use the actual hostname or IP from your SSH configuration. The example uses the address behind the `web1` alias in [Getting started](getting-started.md#connect-to-your-hosts).
 
 ```sh
-ssh-keygen -lf ~/.ssh/known_hosts
+keyfile=$(mktemp)
+ssh-keyscan -t ed25519 -H 203.0.113.10 > "$keyfile"
+ssh-keygen -lf "$keyfile"
 ```
 
-In CI, run `ssh-keyscan` once on a machine you trust, check the fingerprints, and store the result as a CI secret. Write it to `~/.ssh/known_hosts` at the start of each job. Running `ssh-keyscan` inside the job accepts whatever answers, which is no safer than trusting on first use.
+Compare the two fingerprints. Stop if the scan failed or the fingerprints differ. Only after a match, add the verified key.
+
+```sh
+mkdir -p ~/.ssh
+cat "$keyfile" >> ~/.ssh/known_hosts
+rm "$keyfile"
+```
+
+For CI, store the verified entry in your CI system and write it to `~/.ssh/known_hosts` at the start of the job. A fresh [ssh-keyscan](https://man.openbsd.org/ssh-keyscan.1) cannot authenticate the key by itself.
 
 ### Change the policy
 
@@ -296,7 +302,7 @@ The limits apply to `ssh_exec`, `local_exec`, steps, and the standard library ca
   | `extra` | The config for `docker_run`. Extra options, inserted into `docker run` before the image name. |
   | `command` | `docker_run_once`, `docker_exec` and `runtime_exec_cmd`. |
   | `pre_deploy` | The config for `deploy()`. A release command (for example `bin/rails db:migrate`) that runs once in a throwaway container of the new image. |
-  | `pre_deploy_version` | The config for `deploy()`. Prints the database schema version; run in a throwaway container of the new image before and after `pre_deploy`. The last word of its last output line is used in a shell command, so it must match `[A-Za-z0-9._:+-]{1,128}`. |
+  | `pre_deploy_version` | The config for `deploy()`. Prints the database schema version; run in a throwaway container of the new image before and after `pre_deploy`. The last word on the last nonempty line of stdout must start with a letter or digit, contain a digit and match `[A-Za-z0-9._:+-]{1,128}`. |
   | `pre_deploy_undo` | The config for `deploy()`. Undoes `pre_deploy` (for example `bin/rails db:rollback`) in a throwaway container of the new image, if a later step fails and every host was restored, or on a rollback that asks for it. |
   | `pre_deploy_cmd` | The config for `deploy()`. Runs on each host before the switch. |
   | `post_deploy_cmd` | The config for `deploy()`. Runs on each host after the switch. |
@@ -308,11 +314,11 @@ The limits apply to `ssh_exec`, `local_exec`, steps, and the standard library ca
 
 What `nrg` does not do:
 
-- **Rollback goes back one step.** `nrg rollback` redeploys the image saved as `<service>.prev`, or the image you give with `--image`. It does not keep a history of versions to pick from. It also does not undo database migrations or restore volume data, so an older image can meet a database that a newer one changed.
+- **Rollback goes back one step.** `nrg rollback` redeploys the image saved as `<service>.prev`, or the image you give with `--image`. It does not keep a history of versions to pick from. By default the database and volume data stay as they are. [Rollback with `--undo-pre-deploy`](deploy.md#undoing-the-migration) can run a saved migration undo after the container rollback. It cannot restore lost volume data.
 - **`--dest` separates state, not containers.** `--dest staging` keeps its own state and secrets, but the container is always named `<service>-web`. Two destinations on one host would replace each other. Give each destination its own hosts.
 - **`http_*` calls are not under the command time limit.** `http_get` and the others have their own timeout, 30 seconds by default, and nothing stops a script from retrying them for longer. They also do not follow redirects. A redirect is returned as the answer.
 - **Interrupted runs do not resume.** `nrg` never continues a run on its own. After a crash, a Ctrl-C or a lost connection, run `nrg audit --incomplete` and `nrg status shop`, work out where the run stopped, and only then retry.
-- **Interrupted cutovers need you.** If a traffic switch is cut off or its result is unclear, `nrg` keeps the new container and a record of the switch (`<service>.transition.<host>` in the state file). The next deploy to that host refuses to run until you check which version is live and clear the record. In a script, `state_del("shop.transition.web1")` clears it; `nrg remove` clears it too.
+- **Interrupted cutovers need you.** If a traffic switch is cut off or its result is unclear, `nrg` keeps the new container and a record of the switch (`<service>.transition.<host>` in the state file). The next deploy to that host refuses to run until you check which version is live and clear the record. In a script, `state_del("shop.transition.web1")` clears it. Only use `nrg remove shop --host web1 --yes --purge-state` if you also intend to remove the container and its saved deployment records.
 - **A fleet can end up mixed.** A rolling deploy across several hosts undoes itself if it fails, but if the control machine dies or the network drops half way, some hosts can run the new image and some the old one. Run `nrg status shop` to see which.
 - **Transactions are only as good as your undo code.** `transaction()` runs your `on_rollback` code in reverse order after a failure, and carries on if one of them fails. Steps without an `on_rollback` are not undone. Ctrl-C is checked between operations, not in the middle of one.
 - **`docker_cleanup` works on the whole host.** It runs `container prune -f` and `image prune -f`: it removes all stopped containers and all dangling images on the host, for every service. Call it only where that is acceptable.

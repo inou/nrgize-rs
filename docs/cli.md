@@ -41,7 +41,7 @@ The examples on this page use one app called `shop`, with the image `ghcr.io/acm
 
 ### Global option: `--dest <name>`
 
-`--dest` picks a destination, such as `staging` or `production`. Each destination keeps its own state and its own secrets, so a staging deploy never overwrites what production recorded.
+`--dest` picks a destination, such as `staging` or `production`. Staging and production use different state keys. Secret lookup can fall back to the shared secrets file.
 
 ```sh
 nrg --dest staging status shop
@@ -55,7 +55,7 @@ $ nrg exec --dest a --dest b seed.rhai
 Error: conflicting --dest values "a" and "b"; give --dest once
 ```
 
-A name may contain letters, digits, `-` and `_`. When you use `--dest`, `nrg` prints `[nrg] destination: <name>` on stderr first.
+A name may contain ASCII letters, digits, `-` and `_`. When you use `--dest`, `nrg` prints `[nrg] destination: <name>` on stderr first.
 
 `nrg rehearse` does not accept `--dest`. It always works in a fresh temporary folder. `nrg rollback` must use the same `--dest` as the deploy it undoes. See [Destinations](#destinations).
 
@@ -192,7 +192,7 @@ nrg exec --dry-run             # preview
 nrg --dest staging exec        # use the staging state
 ```
 
-A real run takes the state lock and writes `.energize/state.json`. A dry run does neither. It still reads from your hosts, so it is not "offline". See [Dry run](dry-run.md).
+A real run takes the state lock. State changes are saved in `.energize/state.json`. A dry run uses in-memory state and skips the lock. It still reads from your hosts, so it is not "offline". See [Dry run](dry-run.md).
 
 ## `nrg init`
 
@@ -253,7 +253,7 @@ nrg doctor [--file <path>] [--host <host>]... [--checks <file>] [--allow-tempora
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--file <path>` | `Energize.rhai` | The script to compile. |
-| `--host <host>` | hosts saved in state | Check this host. Repeat for more. The check is SSH only, unless `--legacy-tools` is set or state records an image for that host. Then it also probes the container runtime and checks registry login (`docker manifest inspect <image>`). |
+| `--host <host>` | hosts saved in state | Check this host. Repeat for more. The check is SSH only, unless `--legacy-tools` is set or state records an image for that host. Then it also probes the container runtime. On Docker hosts it checks registry access for each recorded image with `docker manifest inspect <image>`. |
 | `--checks <file>` | none | A JSON file with a list of checks you wrote. See [Testing a deploy](rehearsal.md). |
 | `--allow-temporary` | off | Let checks that need a temporary folder run. Without it, those checks fail. |
 | `--legacy-tools` | off | Also require `age`, `ssh`, `rsync` or `scp`, and `docker` or `podman` on your `PATH`, and probe each host for a container runtime. |
@@ -690,7 +690,7 @@ nrg remove <service> [--host <host>] [--yes] [--purge-state]
 | `<service>` | required | The service name you gave `deploy()`. |
 | `--host <host>` | every recorded host | Remove from this host only. |
 | `--yes` | off | Do it. Without `--yes`, `nrg` only prints what it would remove. |
-| `--purge-state` | off | Also delete the service's entries in `.energize/state.json` once removal worked everywhere. |
+| `--purge-state` | off | After successful removal, delete the per-host deployment records for the selected hosts. See below for the service-wide records. |
 
 ```sh
 nrg remove shop
@@ -711,7 +711,7 @@ nrg remove shop --yes --purge-state    # remove, then forget the deploy
 
 `nrg remove` does not touch the shared Caddy proxy or any accessories. The container is force-removed at once, so requests in flight can be dropped, and the proxy keeps its route to the old container until you change it.
 
-A container that is already gone counts as removed. If any host fails, the exit code is non-zero and `--purge-state` is skipped. With `--host`, the shared version and image keys stay, because other hosts may still run that version.
+A container that is already gone counts as removed. If any host fails, the exit code is non-zero and `--purge-state` is skipped. Shared version, image, configuration and runtime keys are deleted only if this invocation removed every recorded host. This includes `--host` when it names the only recorded host. The keys `<service>.pre_deploy_probe`, `<service>.release_hosts` and `<service>.undone_images` can remain. Treat the state file and its backup as sensitive even after a purge.
 
 ## `nrg lock`
 
@@ -771,7 +771,7 @@ It does not open a shell inside a container. Use [`nrg app exec`](#nrg-app-exec)
 
 ## Files nrg creates
 
-`nrg` finds your project root by looking in the current folder and then in each parent folder for `.energize`, `energize.toml` or `.nrg-key`. Inside your home folder, it stops at your home folder. If it finds none, the current folder is the root.
+`nrg` finds your project root by looking in the current folder and then in each parent folder for `.energize`, `energize.toml` or `.nrg-key`. Inside your home folder, it stops at your home folder. If it finds none, the current folder is the root. Running a script directly in your home directory requires a project marker.
 
 | File | Made by | What it holds | Commit it? |
 | --- | --- | --- | --- |
@@ -791,9 +791,9 @@ On your hosts, `nrg` creates `/tmp/nrg-deploy-lock-<service>` (the deploy lock) 
 
 ## Destinations
 
-A destination is a name such as `staging` that you give with `--dest`. It keeps the state and the secrets of one environment apart from the others. State stays in the same `.energize/state.json`, under keys that start with the destination name (for example `staging/shop.version`). There is no separate state file per destination. Secrets do get their own file: `.energize/secrets.staging`.
+A destination is a name such as `staging` that you give with `--dest`. It keeps the state and the secrets of one environment apart from the others. State stays in the same `.energize/state.json`, under keys that start with the destination name (for example `staging/shop.version`). There is no separate state file per destination. The name `default` uses the same state keys as a run without `--dest`. Secrets do get their own file: `.energize/secrets.staging`.
 
-Give each destination its own hosts. The container is always named `<service>-web`, so two destinations on one host would replace each other's container. How to write a script that changes behavior per destination is in [Writing scripts](authoring.md#staging-and-production---dest).
+Give each destination its own hosts. The container is always named `<service>-web`, so two destinations on one host would replace each other's container. How to write a script that changes behavior per destination is in [Writing scripts](authoring.md#staging-and-production).
 
 ## Exit codes
 
@@ -802,9 +802,11 @@ Give each destination its own hosts. The container is always named `<service>-we
 | `0` | It worked. |
 | `1` | It failed: a script error, a failed check, a host that failed, `nrg status --check` found a problem, or `nrg init` found a file already there. |
 | `2` | `nrg` could not use your arguments: an unknown flag or value, two different `--dest` values, or a rehearsal contract that is not valid. |
-| `130` | You pressed Ctrl-C (SIGINT). Also used by `nrg rehearse` when interrupted. |
-| `143` | The process was stopped with SIGTERM. |
+| `130` | Forced exit on a second SIGINT, or an interrupted `nrg rehearse`. |
+| `143` | Forced exit on a second signal when that signal is SIGTERM. |
 | *other* | `nrg app exec` without `-i` returns the exit code of your command. |
+
+A first SIGINT or SIGTERM during `nrg run` or `nrg exec` normally unwinds any open transaction and exits with code 1. See [Interrupt handling](architecture.md#exit-codes).
 
 A script that calls `ssh_exec` and ignores `.ok` exits 0 even when the remote command failed. Check `.ok` yourself, or use `ssh_step`, which throws on failure:
 

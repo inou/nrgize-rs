@@ -26,7 +26,7 @@ $ nrg secrets init
   Add a secret: printf %s VALUE | nrg secrets encrypt KEY [--dest D]
 ```
 
-Add the line it asks for to `.gitignore` (the [full block](#what-to-commit) is below). Then encrypt a value. The value comes from stdin, so it never lands in your shell history:
+Add the line it asks for to `.gitignore` (the [full block](#what-to-commit) is below). Then encrypt a value. The example uses a dummy value. A literal password in a shell command can stay in history. For a real password in Bash, use `read -rs -p "Password: " value`, then `printf %s "$value" | nrg secrets encrypt DB_PASSWORD` and `unset value`.
 
 ```console
 $ printf %s "s3cret-pass" | nrg secrets encrypt DB_PASSWORD
@@ -39,7 +39,8 @@ Use it in `Energize.rhai`:
 ```rhai
 fn show() {
     let pw = secret("DB_PASSWORD");
-    ssh_exec("web1", "echo " + sh_quote(pw));
+    let result = ssh_exec_stdin("web1", "test -n \"$(cat)\"", reveal(pw));
+    if !result.ok { throw "missing password"; }
 }
 ```
 
@@ -49,12 +50,12 @@ Check the plan. The password is hidden:
 $ nrg run show --dry-run
 
 PLAN (dry run — no changes made):
-  ssh     web1                   echo *** [planned; execution-unverified]
+  ssh-stdin web1                   test -n "$(cat)" [planned; execution-unverified]
 1 action(s), 1 host(s). 0 executed.
 ...
 ```
 
-A live run (`nrg run show`) sends the real value to `web1`. Only the plan and the logs hide it.
+A live run (`nrg run show`) sends the value over SSH through standard input. The remote shell checks that it received a nonempty value without printing it.
 
 ## Where nrg looks
 
@@ -85,7 +86,7 @@ CI usually has no `.nrg-key`. Give it the plaintext in an environment variable i
 $ NRG_SECRET_DB_PASSWORD=ci-secret-value nrg run show --dry-run
 
 PLAN (dry run — no changes made):
-  ssh     web1                   echo *** [planned; execution-unverified]
+  ssh-stdin web1                   test -n "$(cat)" [planned; execution-unverified]
 1 action(s), 1 host(s). 0 executed.
 ...
 ```
@@ -95,7 +96,7 @@ The variable must hold the plaintext. If it holds an `ENC[...]` token, nrg stops
 ```console
 $ NRG_SECRET_DB_PASSWORD='ENC[abc]' nrg run show --dry-run
 Error: Runtime error: secret 'DB_PASSWORD': $NRG_SECRET_DB_PASSWORD holds an ENC[...] token; the environment variable must hold the plaintext (encrypted values belong in .energize/secrets) (line 2, position 14)
-in call to function 'show' (line 6, position 1)
+in call to function 'show' (line 7, position 1)
 
 PLAN (dry run — no changes made):
 ...
@@ -144,7 +145,7 @@ Anyone with `.nrg-key` can decrypt every secret in the repo. To let a teammate d
 
 | You want | Write |
 |----------|-------|
-| a safe shell argument | `sh_quote(secret("X"))` |
+| a quoted shell argument (visible in the process arguments) | `sh_quote(secret("X"))` |
 | the plaintext (an env map, a JSON body) | `reveal(secret("X"))` |
 
 Here is an `Energize.rhai` with the mistake (`bad`) and a `reveal` (`dbg`) next to `show`:
@@ -152,7 +153,8 @@ Here is an `Energize.rhai` with the mistake (`bad`) and a `reveal` (`dbg`) next 
 ```rhai
 fn show() {
     let pw = secret("DB_PASSWORD");
-    ssh_exec("web1", "echo " + sh_quote(pw));
+    let result = ssh_exec_stdin("web1", "test -n \"$(cat)\"", reveal(pw));
+    if !result.ok { throw "missing password"; }
 }
 
 fn bad() {
@@ -168,8 +170,8 @@ Joining a Secret to a string with `+` throws:
 
 ```console
 $ nrg run bad --dry-run
-Error: Runtime error: refusing to concatenate a Secret into a string; use sh_quote(secret) for a shell argument or reveal(secret) for explicit plaintext (line 7, position 30)
-in call to function 'bad' (line 14, position 1)
+Error: Runtime error: refusing to concatenate a Secret into a string; use sh_quote(secret) for a shell argument or reveal(secret) for explicit plaintext (line 8, position 30)
+in call to function 'bad' (line 15, position 1)
 ...
 ```
 

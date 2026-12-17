@@ -38,6 +38,8 @@ fn rollback(version) {
 }
 ```
 
+Before a live run, place your build in `/srv/staged/shop` on the host. Give the deploy user write access to `/srv/shop` and permission to restart and stop the service with `sudo -n`. Configure the service to run from `/srv/shop/current` and expose `/health` on port 8080. The sample health command checks once, so add retries if your app takes time to start.
+
 Look at the plan first:
 
 ```sh
@@ -80,8 +82,8 @@ flowchart LR
 - A release directory is created once and never rebuilt. Deploying a version that already exists fails.
 - `current` is replaced in one atomic step, so nothing ever sees a half-switched link.
 - While a deploy or rollback runs, the lock directory `.nrg-release-lock` blocks a second one on the same host. If a crash leaves it behind, see [Safety and limits](safety.md#known-limits); `nrg lock` does not manage this lock.
-- Versions may contain letters, digits, `.`, `_` and `-`. The root must be an absolute path without a trailing slash, such as `/srv/shop`.
-- If `/srv/shop/current` exists but is not a symlink, nrg stops.
+- Use a nonempty version containing ASCII letters, digits, `.`, `_` and `-`. The names `.` and `..` are reserved. The root must be an absolute path without a trailing slash, such as `/srv/shop`.
+- An existing `/srv/shop/current` must be a symlink to an absolute path of the form `/srv/shop/releases/<version>`.
 
 The steps run in this order:
 
@@ -125,7 +127,7 @@ With `keep: 3`, nrg keeps the new release, the one it replaced and the newest ot
 
 ## When a step fails
 
-- If `prepare`, `build` or `migrate` fails, nothing live has changed. `current` still points at the old release, and the lock is released. The half-built directory stays, so use a new version name for the next try.
+- If `prepare`, `build` or `migrate` fails, `current` stays unchanged and the lock is released. Changes made by hooks, including database migrations, can persist. The half-built directory stays, so use a new version name for the next try.
 - If `activate` or `health` fails after the switch, nrg points `current` back at the previous release, runs `activate` again, then runs `health` to check it.
 - If it was the first release, there is nothing to go back to. nrg removes `current` and runs `deactivate` if you set it.
 
@@ -139,7 +141,7 @@ Name the release you want back:
 nrg run rollback v1
 ```
 
-This checks that `releases/v1` exists, switches `current`, then runs `activate` and `health`. It does not rebuild or migrate. nrg never guesses which release is safe, so you always give the version.
+This checks that `releases/v1` exists, switches `current`, then runs `activate` and `health`. It does not rebuild or migrate. Choose a known good release. A failed build can leave an incomplete directory that also passes the existence check. nrg never guesses which release is safe, so you always give the version.
 
 ## Several hosts
 

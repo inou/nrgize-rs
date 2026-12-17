@@ -35,7 +35,7 @@ Energize Doctor
 ✓ All checks passed!
 ```
 
-Doctor only compiles the script. It does not run it, and it does not prove your servers are ready. To check a server, declare checks in a JSON file. This `checks.json` has three:
+Doctor compiles the script without running its top level or tasks. It can still contact hosts from saved deployment state. To check a server, declare checks in a JSON file. This `checks.json` has three:
 
 ```json
 [
@@ -75,7 +75,7 @@ A `read-only` check runs the command you wrote, on the host, so keep it harmless
 
 | Kind | What it runs | Needs `command`? | Needs `--allow-temporary`? |
 | --- | --- | --- | --- |
-| `read-only` | Your command, on `host` | Yes | No |
+| `read-only` | Your command, locally or on `host` | Yes | No |
 | `syntax` | `bash -n` on your command, on your machine or on `host` if you set it | Yes | No |
 | `file-permissions` | Makes a temporary folder under `directory` (default `.`) and checks that a copied file ends up with mode 600 | No | Yes |
 | `rsync-permissions` | The same check, for a file copied with rsync | No | Yes |
@@ -218,13 +218,21 @@ A contract runs in a restricted engine. It can import only `std/contracts` and `
 
 ## What rehearsal does not do
 
-- It does not connect to your hosts. There is no SSH. Everything runs on the machine where you typed the command.
+- Rehearsal starts commands locally. A command you supply can still run SSH or contact a remote service.
 - It is not a sandbox. Your commands have your normal file and network access, so write them for throwaway resources.
 - It does not install runtimes. Anything your commands need must already be on `PATH`.
 - It does not prove your framework or servers work. It proves the steps you wrote behave as you declared.
 - Your cleanup must stop anything it started. Deleting the temporary folder does not stop a background process.
 
 If a step fails, later steps are skipped. Cleanup still runs.
+
+## Try the included HTTP example
+
+From a repository checkout with Python 3 and `nrg` on your PATH, run the [example contract](https://github.com/inou/nrgize-rs/blob/main/examples/rehearsal/Rehearsal.rhai) with its local [test service](https://github.com/inou/nrgize-rs/blob/main/examples/rehearsal/service.py).
+
+```sh
+nrg rehearse examples/rehearsal/Rehearsal.rhai --execute --faults
+```
 
 ## In CI
 

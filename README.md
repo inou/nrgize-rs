@@ -43,7 +43,7 @@ brew install inou/nrg/nrg
 Or pin it per project with [mise](https://mise.jdx.dev):
 
 ```bash
-mise use --pin github:inou/nrgize-rs
+mise use --pin github:inou/nrgize-rs@0.4.1
 ```
 
 Check it worked with `nrg --version`. For checksums, pinning a version and the optional tools, see [Getting started](docs/getting-started.md#install).
@@ -54,10 +54,13 @@ Before you start, you need:
 
 - A `Dockerfile` in the current directory. `nrg` builds the image on your machine.
 - Docker on your machine, logged in to `ghcr.io` so it can push.
-- Two servers, `web1` and `web2`, that you can reach over SSH and that have Docker installed. They must be able to pull `ghcr.io/acme/shop` (the image is public, or each host is logged in), and you must have connected to each host once so its key is in `known_hosts`.
+- Two Linux servers, `web1` and `web2`, that you can reach over SSH and that have Docker installed. They must be able to pull `ghcr.io/acme/shop` (the image is public, or each host is logged in), and you must have connected to each host once so its key is in `known_hosts`.
+- The SSH user needs access to Docker and permission to create or update `/etc/caddy` on first boot. Install `curl` on each host.
 - The name `shop.example.com` must point at both servers, and ports 80 and 443 must be free on them, so Caddy can get HTTPS certificates. See [Getting started](docs/getting-started.md) to prepare the servers.
 
-If the image already exists, set `skip_build: true` in the config below and `nrg` will not build it.
+If CI has already pushed the image, add `skip_build: true, skip_push: true,` to the map inside `ship`. The hosts will pull the specified tag directly.
+
+Replace the example host aliases, image repository and domain with your own. The app must listen on port 3000 inside the container and return HTTP 200 at `/up`.
 
 Put this in a file called `Energize.rhai`. It deploys the image `ghcr.io/acme/shop` to two servers, `web1` and `web2`, and serves it on `shop.example.com`:
 

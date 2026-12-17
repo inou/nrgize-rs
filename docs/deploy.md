@@ -21,9 +21,9 @@ const HOSTS = ["web1", "web2"];
 
 fn ship(tag) {
     deploy::deploy(global::HOSTS, "ghcr.io/acme/shop:" + tag, "shop", #{
+        domain: "shop.example.com",
         container_port: 3000,
         health_path: "/up",
-        domain: "shop.example.com",
     });
 }
 
@@ -54,7 +54,7 @@ It prints the same steps, with real container names and ports.
 
 ## Before the first deploy
 
-Each host needs Docker and the Caddy proxy. `nrg setup` installs Docker (with `--yes`) and starts Caddy. Look first:
+Replace the sample image, host names and domain before deploying. Point DNS at the hosts and allow inbound HTTP and HTTPS on ports 80 and 443. Each Linux host needs `curl`, Docker and the Caddy proxy. The SSH user must be able to run Docker and create or update `/etc/caddy` when booting Caddy. Authenticate on the build machine for pushes and on each host for private pulls. See [Registry login](stdlib.md#stdregistry). `nrg setup` installs Docker (with `--yes`) and starts Caddy. Look first:
 
 ```console
 $ nrg setup --host web1 --host web2 --dry-run
@@ -63,6 +63,7 @@ Would install Docker (https://get.docker.com) on: web1, web2
 PLAN (dry run — no changes made):
   ssh     web1                   docker pull 'caddy:2' [planned; execution-unverified]
   ssh     web1                   docker rm -f caddy 2>/dev/null || true [planned; execution-unverified]
+  ssh     web1                   install -d -m 700 /etc/caddy [planned; execution-unverified]
   write   web1                   write 106 bytes -> /etc/caddy/caddy.json [planned; execution-unverified]
   ssh     web1                   docker run -d --name caddy --restart unless-stopped --network host ... [planned; execution-unverified]
   ...
@@ -164,7 +165,7 @@ Until the whole fleet passes, the old containers keep running. If a later host f
 
 The unwinding does not touch your database. If you ran a `pre_deploy` migration, it stays applied unless you set `pre_deploy_undo` (which runs only if every host was restored). See [Database migrations](#database-migrations).
 
-What `nrg` cannot undo: if your network drops, or `nrg` is killed, in the middle of a switch, it cannot know which version Caddy points at. In that case it keeps the new container and leaves a transition journal (`shop.transition.<host>` in state) for you to check. The next deploy to that host refuses to start (`Unreconciled deployment transition for shop on web1; verify remote routing and containers before clearing this journal.`) until you have checked and cleared it. To clear it, call `state_del("shop.transition.web1")` in a script, or run `nrg remove`. See [Known limits](safety.md#known-limits).
+What `nrg` cannot undo: if your network drops, or `nrg` is killed, in the middle of a switch, it cannot know which version Caddy points at. In that case it keeps the new container and leaves a transition journal (`shop.transition.<host>` in state) for you to check. The next deploy to that host refuses to start (`Unreconciled deployment transition for shop on web1; verify remote routing and containers before clearing this journal.`) until you have checked and cleared it. To clear it, call `state_del("shop.transition.web1")` in a script, or use `nrg remove shop --host web1 --yes --purge-state` if you intend to remove the container and its deployment records. See [Known limits](safety.md#known-limits).
 
 ## Options
 
@@ -175,14 +176,14 @@ Put these in the map you pass as the fourth argument to `deploy()`. Every key is
 | `container_port` | `3000` | Port your app listens on inside the container. |
 | `envs` | `#{}` | Environment variables for the container. |
 | `volumes` | `#{}` | Mounts as `#{ "/host/path": "/container/path" }`. |
-| `network` | none (no Docker network) | Docker network to attach the container to. |
+| `network` | runtime default | Docker network to attach the container to. |
 | `publish_all_interfaces` | `false` | Publish the port on every interface instead of loopback only. |
 | `health_path` | `"/up"` | URL path that must return `200`. |
 | `health_attempts` | `30` | How many times to try before failing the deploy. |
 | `health_interval` | `2` | Seconds between tries. |
 | `health_timeout` | `30` | Seconds to wait for each request. |
 | `health_consecutive` | `1` | Passes in a row required. Raise it for apps that flap while booting. |
-| `domain` | none | Your domain. Caddy gets a certificate for it automatically. |
+| `domain` | none | Caddy uses this hostname to match requests and obtain a certificate. Without it, you need a separate TLS configuration. |
 | `proxy_version` | `"2"` | Caddy image tag, used when `nrg` starts Caddy. It does not replace a Caddy that is already running. |
 | `keep_images` | unset | Keep only the newest N other tags of the image on each host. The current and previous tags are always kept. |
 | `pre_deploy` | none | Command run once in the new image before traffic moves. See [Database migrations](#database-migrations). |
@@ -195,7 +196,7 @@ Put these in the map you pass as the fourth argument to `deploy()`. Every key is
 | `dockerfile` | `"Dockerfile"` | Dockerfile path. |
 | `build_context` | `"."` | Build context directory. |
 | `platform` | none | Target platform, or a comma-separated list for a multi-arch image. |
-| `skip_build` | `false` | Do not build. Use an image that already exists. |
+| `skip_build` | `false` | Skip the build. For an image already in the registry, also set `skip_push: true` to skip the separate push. |
 | `skip_push` | `false` | Do not push. A build with a comma-separated `platform` pushes as it builds, so that combination is refused. |
 | `skip_lock` | `false` | Do not take the deploy lock. See [Safety and limits](safety.md). |
 
@@ -218,6 +219,7 @@ const HOSTS = ["web1", "web2"];
 
 fn ship(tag) {
     deploy::deploy(global::HOSTS, "ghcr.io/acme/shop:" + tag, "shop", #{
+        domain: "shop.example.com",
         pre_deploy: "bin/rails db:migrate",
     });
 }
@@ -246,6 +248,7 @@ To undo it, set `pre_deploy_undo`. Also set `pre_deploy_version`, so `nrg` knows
 
 ```rhai
 deploy::deploy(global::HOSTS, "ghcr.io/acme/shop:" + tag, "shop", #{
+    domain: "shop.example.com",
     pre_deploy: "bin/rails db:migrate",
     pre_deploy_version: "bin/rails db:version",
     pre_deploy_undo: "bin/rails db:migrate VERSION={before}",
@@ -293,6 +296,7 @@ const HOSTS = ["web1", "web2"];
 
 fn ship(tag) {
     deploy::deploy(global::HOSTS, "ghcr.io/acme/shop:" + tag, "shop", #{
+        domain: "shop.example.com",
         envs: #{
             "DATABASE_URL": reveal(secret("DATABASE_URL")),
             "RAILS_ENV": "production",
@@ -320,6 +324,7 @@ const HOSTS = ["web1", "web2"];
 
 fn ship(tag) {
     deploy::deploy(global::HOSTS, "ghcr.io/acme/shop:" + tag, "shop", #{
+        domain: "shop.example.com",
         platform: "linux/amd64",
     });
 }
@@ -329,6 +334,7 @@ For one image that runs on both, list both. Replace the `deploy::deploy(...)` ca
 
 ```rhai
 deploy::deploy(global::HOSTS, "ghcr.io/acme/shop:" + tag, "shop", #{
+    domain: "shop.example.com",
     platform: "linux/amd64,linux/arm64",
 });
 ```
@@ -337,6 +343,7 @@ To build on a server instead of your laptop, set `build_host`. Again, this repla
 
 ```rhai
 deploy::deploy(global::HOSTS, "ghcr.io/acme/shop:" + tag, "shop", #{
+    domain: "shop.example.com",
     build_host: "build1",
 });
 ```
@@ -388,7 +395,7 @@ $ nrg rollback shop --undo-pre-deploy
     If this step is interrupted, the migration may be half-undone: check the database by hand.
 ```
 
-In order, `nrg` first rolls the containers back to the previous image and waits for that to finish. Then it runs the undo once, on the first host, in a throwaway container from the image you are leaving (it has the migration files). The command, `envs` and `network` are the ones saved when that release was deployed, so only a release deployed with this version of `nrg` or later can be undone. `nrg` does not print the saved command here, because it can contain a secret. `--dry-run` shows the undo as the last step of the plan.
+In order, `nrg` first rolls the containers back to the previous image and waits for that to finish. Then it runs the undo once, on the first host, in a throwaway container from the image you are leaving (it has the migration files). The command, `envs` and `network` are the ones saved when that release was deployed, so only a release deployed with `nrg` 0.3.0 or later can be undone. `nrg` does not print the saved command here, because it can contain a secret. `--dry-run` shows the undo as the last step of the plan.
 
 It refuses to start, before it changes anything on a host, in these cases:
 
@@ -441,7 +448,7 @@ Accessories have no health check and no rollback. `accessory_run` and `accessory
 | Follow logs from all hosts | `nrg logs shop -f` |
 | Open a console in the live container | `nrg app exec shop --host web1 -i -- bin/rails console` |
 | See what ran, when and who ran it | `nrg audit` |
-| Stop and remove the app on one host | `nrg remove shop --host web1` |
+| Preview removal on one host | `nrg remove shop --host web1` |
 | See who holds the deploy lock | `nrg lock status shop --host web1` |
 
 `nrg remove` only prints a plan until you add `--yes`. It leaves Caddy and your accessories alone:
@@ -477,6 +484,10 @@ import "std/caddy" as caddy;
 const HOSTS = ["web1", "web2"];
 
 fn maintenance(mode) {
+    if mode != "on" && mode != "off" { throw "use on or off"; }
+    for host in global::HOSTS {
+        if !has_state("shop.target." + host) { throw "deploy shop to " + host + " first"; }
+    }
     for host in global::HOSTS {
         caddy::proxy_maintenance(host, "shop", mode == "on", #{
             target: state_get("shop.target." + host),

@@ -7,12 +7,14 @@
 // database for API routes). Health check on /api/health.
 //
 // Required secrets: REGISTRY_PASSWORD (and DB_PASSWORD if you enable the accessory)
-// Required env:     DEPLOY_TAG
+// Set DEPLOY_TAG to an immutable tag for rollback (defaults to latest).
 // =============================================================================
 
 import "std/recipe" as recipe;
 
 let SERVICE = "myapp";
+// Replace the database hostname and private bind address (10.0.0.3) together.
+// Only the web hosts should be able to reach the published database/cache ports.
 let DB_HOST = "deploy@db.example.com";
 let APP_PORT = 3000;
 
@@ -32,7 +34,7 @@ let accessories = [];
 if DATABASE_URL != "" {
     accessories.push(#{
         name: SERVICE + "-db", image: "postgres:16",
-        ports: #{ "5432": "5432" },
+        ports: #{ "10.0.0.3:5432": "5432" },
         envs: #{ "POSTGRES_DB": SERVICE, "POSTGRES_USER": SERVICE,
                  "POSTGRES_PASSWORD": reveal(secret("DB_PASSWORD")) },
         volumes: #{ "myapp-db-data": "/var/lib/postgresql/data" },
@@ -47,6 +49,7 @@ recipe::standard_deploy(#{
     registry_password: secret("REGISTRY_PASSWORD"),
     web_hosts:         ["deploy@web1.example.com", "deploy@web2.example.com"],
     db_host:           DB_HOST,
+    domain:            "myapp.example.com",
     port:              APP_PORT,
     health_path:       "/api/health",
     envs:              envs,

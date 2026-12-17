@@ -37,7 +37,7 @@ fn ship(tag) {
 }
 ```
 
-Before you run it, check three things: a Dockerfile in this folder, push access to `ghcr.io/acme`, and Docker on each host. See [Getting started](getting-started.md).
+Replace the example values with your hosts, image repository and domain. You need a Dockerfile, registry push access, and SSH and Docker access on each host. Check [host setup](deploy.md#before-the-first-deploy) before the first deployment.
 
 First look at the plan. A dry run reads from your hosts but changes nothing:
 

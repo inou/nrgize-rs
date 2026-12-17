@@ -38,7 +38,8 @@ let results = ssh_exec_all(["web1", "web2"], "docker pull ghcr.io/acme/shop:v2")
 for r in results {
     if !r.ok { throw "pull failed on " + r.host + ": " + r.stderr; }
 }
-write_remote("web1", "PORT=3000\n", "/etc/shop/shop.env");
+let written = write_remote("web1", "PORT=3000\n", "/etc/shop/shop.env");
+if !written.ok { throw written.stderr; }
 ```
 
 ```text
@@ -198,10 +199,14 @@ Copy files to and from hosts, and read local files.
 `write_remote` sends the content over standard input, so it never appears on a command line or in logs. It writes a temporary file next to the target, sets the mode, then renames it into place. A reader never sees a half-written file. It also fixes the mode of a file that already exists. A symlink or directory as the target is refused.
 
 ```rhai
+// Supply APP_TOKEN and create deploy/Caddyfile locally before previewing.
 let token = secret("APP_TOKEN");
 let env = "APP_TOKEN=" + reveal(token) + "\nPORT=3000\n";
-write_remote("web1", env, "/etc/shop/shop.env");                                   // mode 0600
-write_remote("web1", read_file("deploy/Caddyfile"), "/etc/caddy/Caddyfile", "0644"); // readable by the proxy
+let config = read_file("deploy/Caddyfile");
+let written = write_remote("web1", env, "/etc/shop/shop.env");
+if !written.ok { throw written.stderr; }
+let copied = write_remote("web1", config, "/etc/caddy/Caddyfile", "0644");
+if !copied.ok { throw copied.stderr; }
 ```
 
 `upload_file` and `download_file` move bytes without loading them into the script. Use them for archives and other files you do not need to read. They use plain SSH and need no `rsync`. The file is written under a temporary name and renamed when complete. The owner of an uploaded file is the SSH user. A downloaded file is owned by you. The parent directory must exist and be writable.
@@ -228,6 +233,7 @@ Runs a list of checks before you change anything. It returns `()` and throws on 
 The two `...-permissions` kinds create files, so you must pass `true` as `allow_temporary`. A dry run skips them and says so in the plan.
 
 ```rhai
+// Create deploy/release.sh locally first. Even a dry run reads this file.
 preflight([
     #{ name: "docker is installed", kind: "read-only", host: "web1", command: "docker --version" },
     #{ name: "release script parses", kind: "syntax", command: read_file("deploy/release.sh") },
@@ -405,9 +411,10 @@ A `.env` file is never read. Decryption also happens in a dry run. A value that 
 Every secret you read is hidden (shown as `***`) in logs and plans.
 
 ```rhai
-let pw = secret("REGISTRY_PASSWORD");
 print(sh_quote("a b$c"));        // 'a b$c'
-ssh_exec("web1", "myctl --token=" + sh_quote(secret("API_TOKEN")));
+let pw = secret("REGISTRY_PASSWORD");
+let login = ssh_exec_stdin("web1", "docker login ghcr.io -u robot --password-stdin", reveal(pw));
+if !login.ok { throw "login failed"; }
 ```
 
 Adding a `Secret` to a string stops the script with an error. Without that, you would build a broken command with `***` in it:
@@ -434,8 +441,8 @@ A transaction lets you register undo steps as you go. If the body throws, the un
 
 ```rhai
 transaction(|| {
-    ssh_exec("web1", "docker run -d --name shop-new ghcr.io/acme/shop:v2");
-    on_rollback(|| { ssh_exec("web1", "docker rm -f shop-new"); });
+    ssh_step("web1", "Start candidate", "docker run -d --name shop-new ghcr.io/acme/shop:v2");
+    on_rollback(|| { ssh_step("web1", "Remove candidate", "docker rm -f shop-new"); });
 
     let healthy = false;
     for attempt in 0..30 {

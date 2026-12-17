@@ -1,4 +1,4 @@
-// Energize.rhai — Example deployment configuration for a Rails/Phoenix/Node app.
+// Energize.rhai — Rails deployment example.
 //
 // A single file that defines your entire
 // deployment workflow. Run with: nrg exec
@@ -16,7 +16,7 @@
 import "std/runtime" as rt;
 import "std/deploy" as deploy;
 import "std/registry" as registry;
-import "std/docker" as docker;
+import "std/recipe" as recipe;
 
 // Auto-detect container runtime (Docker, Podman, OrbStack, nerdctl).
 rt::set_runtime("auto");
@@ -35,6 +35,7 @@ let WEB_HOSTS = [
     "deploy@10.0.0.2",
 ];
 
+// Replace the private IP here and in both port mappings below.
 let DB_HOST = "deploy@10.0.0.3";
 
 let REGISTRY_SERVER   = "ghcr.io";
@@ -53,18 +54,18 @@ registry::registry_login_all(WEB_HOSTS, REGISTRY_SERVER, REGISTRY_USER, REGISTRY
 // 2. Ensure accessories are running.
 print("\n==> Accessories");
 deploy::accessory_run(DB_HOST, SERVICE + "-db", "postgres:16", #{
-    ports:   #{ "5432": "5432" },
+    ports:   #{ "10.0.0.3:5432": "5432" },
     envs:    #{
         "POSTGRES_DB":       SERVICE + "_production",
         "POSTGRES_USER":     SERVICE,
         "POSTGRES_PASSWORD": reveal(secret("DB_PASSWORD")),
     },
-    volumes: #{},
+    volumes: #{ "myapp-db-data": "/var/lib/postgresql/data" },
 });
 
 deploy::accessory_run(DB_HOST, SERVICE + "-redis", "redis:7", #{
-    ports:   #{ "6379": "6379" },
-    volumes: #{},
+    ports:   #{ "10.0.0.3:6379": "6379" },
+    volumes: #{ "myapp-redis-data": "/data" },
 });
 
 // 3. Deploy web service with zero-downtime rolling update.
@@ -74,8 +75,9 @@ deploy::accessory_run(DB_HOST, SERVICE + "-redis", "redis:7", #{
 //    the encoded password ("p%40ssw0rd%231") would not match the registered plaintext — which is
 //    why url_encode() registers the ENCODED form for redaction too.
 let DB_PASSWORD = url_encode(reveal(secret("DB_PASSWORD")));
-let DB_HOSTNAME = DB_HOST.split("@")[1];
+let DB_HOSTNAME = recipe::db_hostname(DB_HOST);
 deploy::deploy(WEB_HOSTS, FULL_IMAGE, SERVICE, #{
+    domain: "myapp.example.com",
     container_port: 3000,
     envs: #{
         "DATABASE_URL":     "postgres://" + SERVICE + ":" + DB_PASSWORD + "@" + DB_HOSTNAME + ":5432/" + SERVICE + "_production",

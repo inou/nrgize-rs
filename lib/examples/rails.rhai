@@ -6,15 +6,15 @@
 // recipe (see the `import` line below). Only the Rails-specific values live here; the common
 // registry-login + accessories + rolling-deploy flow is in the recipe.
 //
-//   1. Build/push happen in your CI (or set skip_build/skip_push false to build here)
+//   1. Build and push locally (set skip_build and skip_push to true for a CI image)
 //   2. Pull on all web servers
 //   3. Run db:migrate ONCE in a throwaway container built on the NEW image (pre_deploy)
 //   4. Rolling deploy with Caddy traffic switching + /up health check
-//   5. Clean up old containers and images
+//   5. Clean up old containers (set keep_images to prune old image tags)
 //
 // Required secrets ($NRG_SECRET_<NAME> env, or .energize/secrets via `nrg secrets encrypt`):
 //   REGISTRY_PASSWORD, DATABASE_URL, SECRET_KEY_BASE, DB_PASSWORD
-// Required env:  DEPLOY_TAG (image tag, e.g. a git SHA)
+// Set DEPLOY_TAG to an immutable tag for rollback (defaults to latest).
 //
 // SECRET NOTE: pass the raw Secret to the recipe's registry_password (off-argv
 // --password-stdin); reveal() secrets only when placing them into the env map.
@@ -23,6 +23,8 @@
 import "std/recipe" as recipe;
 
 let SERVICE = "myapp";
+// Replace the database hostname and private bind address (10.0.0.3) together.
+// Only the web hosts should be able to reach the published database/cache ports.
 let DB_HOST = "deploy@db.example.com";
 
 recipe::standard_deploy(#{
@@ -33,6 +35,7 @@ recipe::standard_deploy(#{
     registry_password: secret("REGISTRY_PASSWORD"),
     web_hosts:         ["deploy@web1.example.com", "deploy@web2.example.com"],
     db_host:           DB_HOST,
+    domain:            "myapp.example.com",
     port:              3000,
     health_path:       "/up",   // Rails 7.1+ ships /up by default
     envs: #{
@@ -47,11 +50,11 @@ recipe::standard_deploy(#{
     pre_deploy: "bin/rails db:migrate",
     accessories: [
         #{ name: SERVICE + "-db", image: "postgres:16",
-           ports: #{ "5432": "5432" },
+           ports: #{ "10.0.0.3:5432": "5432" },
            envs: #{ "POSTGRES_DB": SERVICE + "_production", "POSTGRES_USER": SERVICE,
                     "POSTGRES_PASSWORD": reveal(secret("DB_PASSWORD")) },
            volumes: #{ "myapp-db-data": "/var/lib/postgresql/data" } },
         #{ name: SERVICE + "-redis", image: "redis:7-alpine",
-           ports: #{ "6379": "6379" }, volumes: #{ "myapp-redis-data": "/data" } },
+           ports: #{ "10.0.0.3:6379": "6379" }, volumes: #{ "myapp-redis-data": "/data" } },
     ],
 });

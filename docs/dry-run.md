@@ -26,7 +26,7 @@ fn ship(tag) {
 }
 ```
 
-Add `--dry-run` to see the plan:
+Add `--dry-run` to see the plan. This example starts with empty state on two reachable hosts where neither container exists. The action count varies with host state and failed probes.
 
 ```console
 $ nrg run ship v1 --dry-run
@@ -51,7 +51,7 @@ PLAN (dry run — no changes made):
   ...
   ssh     web1                   docker rename 'shop-web-v1-<auto>' 'shop-web' [planned; execution-unverified]
   ...
-55 action(s), 2 host(s). 0 executed.
+56 action(s), 2 host(s). 0 executed.
 Reads ran against the hosts' current state (an unreachable host is assumed absent); mutations returned synthetic success, nothing carries across steps, and waits are assumed to pass.
 ```
 
@@ -138,18 +138,18 @@ The host column is `-` when a row is not tied to one host.
 The last lines tell you how much was done:
 
 ```text
-55 action(s), 2 host(s). 0 executed.
+56 action(s), 2 host(s). 0 executed.
 ```
 
 `0 executed` means no planned change ran. The rows are in the order the script would run them.
 
-Secrets never appear in a plan. They print as `***`. State rows show a size, not the value. `write` rows show the byte count, not the content. Stdin rows show only the command.
+The plan replaces registered secret values with `***`. Plain environment variables and transformed values can still appear. See [redaction limits](secrets.md#what-this-does-not-protect). State rows show a size, not the value. `write` rows show the byte count, not the content. Stdin rows show only the command.
 
 ```rhai
 fn send() {
     write_remote("web1", "port=3000\n", "/etc/shop.conf");
     let t = secret("SHOP_TOKEN");
-    ssh_exec("web1", "login --token " + reveal(t));
+    ssh_exec_stdin("web1", "docker login ghcr.io -u deploy --password-stdin", reveal(t));
     state_set("shop.note", "hello");
 }
 ```
@@ -158,7 +158,7 @@ fn send() {
 $ NRG_SECRET_SHOP_TOKEN=abc123 nrg run send --dry-run
 PLAN (dry run — no changes made):
   write   web1                   write 10 bytes -> /etc/shop.conf [planned; execution-unverified]
-  ssh     web1                   login --token *** [planned; execution-unverified]
+  ssh-stdin web1                   docker login ghcr.io -u deploy --password-stdin [planned; execution-unverified]
   state   -                      shop.note = <5 bytes> [planned; execution-unverified]
 3 action(s), 1 host(s). 0 executed.
 Reads ran against the hosts' current state ...
@@ -170,7 +170,8 @@ Rule 3 matters when you write your own checks. After a planned change, a real re
 
 ```rhai
 fn restart() {
-    ssh_exec("web1", "docker run -d --name shop-web ghcr.io/acme/shop:v1");
+    let started = ssh_exec("web1", "docker run -d --name shop-web ghcr.io/acme/shop:v1");
+    if !started.ok { throw started.stderr; }
     if is_dry_run() {
         print("dry run: skipping the running check");
     } else if !container_running("web1", "shop-web") {

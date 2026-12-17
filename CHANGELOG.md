@@ -8,6 +8,19 @@ The full release notes for each tag live in [`docs/releases/`](docs/releases/).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-17
+
+See the [upgrade notes](docs/releases/v0.4.1.md) for existing starter files.
+
+### Changed
+
+- The container starters now show a public app domain and a private database host address. Replace both before deploying. The Django and Laravel starters leave static files and caches to the app build or startup because migration containers are temporary.
+- The Laravel starter selects MySQL and passes the database URL as `DB_URL`. The Django starter limits allowed hosts to the app domain and `localhost`. The Phoenix starter uses the same hostname for Caddy and `PHX_HOST`.
+
+### Documentation
+
+- Corrected the install, deployment, rollback and secrets guides. The example rehearsal contracts now run in an empty workspace, and tests check the documented deployment plans.
+
 ## [0.4.0] - 2026-12-17
 
 The Cargo package is now called `nrgize`. The command remains `nrg`.
@@ -238,7 +251,8 @@ release was published, see 0.1.3). See [v0.1.2 notes](docs/releases/v0.1.2.md).
 - Secrets and remote builds use private temporary files; decrypted files are published only
   after authentication succeeds; replay and compensation redaction improved.
 
-[Unreleased]: https://github.com/inou/nrgize-rs/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/inou/nrgize-rs/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/inou/nrgize-rs/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/inou/nrgize-rs/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/inou/nrgize-rs/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/inou/nrgize-rs/compare/v0.1.5...v0.2.0

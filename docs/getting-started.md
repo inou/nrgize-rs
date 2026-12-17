@@ -28,10 +28,10 @@ curl -fsSL https://raw.githubusercontent.com/inou/nrgize-rs/main/scripts/install
 To install a fixed version, run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/inou/nrgize-rs/main/scripts/install.sh | sh -s -- --version v0.3.0
+curl -fsSL https://raw.githubusercontent.com/inou/nrgize-rs/main/scripts/install.sh | sh -s -- --version v0.4.1
 ```
 
-To install into another folder, replace `--version v0.3.0` with `--bin-dir DIR`.
+To install into another folder, replace `--version v0.4.1` with `--bin-dir DIR`.
 
 With Homebrew:
 
@@ -44,10 +44,10 @@ brew install inou/nrg/nrg
 With [mise](https://mise.jdx.dev), which records the version in the project's `mise.toml` so everyone on the project runs the same `nrg`:
 
 ```bash
-mise use --pin github:inou/nrgize-rs
+mise use --pin github:inou/nrgize-rs@0.4.1
 ```
 
-mise downloads the release build for your system, and `--pin` writes the exact version instead of `latest`. `nrg` is then on your `PATH` inside the project folder if your shell has mise activated; otherwise run it as `mise exec -- nrg`.
+Specifying `@0.4.1` selects that release explicitly. mise downloads the release build for your system, and `--pin` writes the exact version instead of `latest`. `nrg` is then on your `PATH` inside the project folder if your shell has mise activated; otherwise run it as `mise exec -- nrg`.
 
 With Cargo (Rust 1.95 or newer), install the `nrgize` crate from crates.io. The executable is called `nrg`.
 
@@ -61,11 +61,11 @@ To try the latest changes on GitHub instead, run
 cargo install --git https://github.com/inou/nrgize-rs --locked
 ```
 
-Check that it works:
+Check the installed version. The Homebrew tap can lag behind a new GitHub release.
 
 ```console
 $ nrg --version
-nrg 0.4.0
+nrg 0.4.1
 ```
 
 ### Homebrew troubleshooting
@@ -84,8 +84,8 @@ To upgrade, run `brew update && brew upgrade inou/nrg/nrg`.
 
 | Tool | When you need it |
 |---|---|
-| `ssh` | Always. Every command on a server goes through it. |
-| `age` and `age-keygen` | When you use `nrg secrets` or secrets in scripts. Get them from [age](https://github.com/FiloSottile/age). |
+| `ssh` | Running commands on SSH hosts and transferring files. Local tasks need no SSH server. |
+| `age` and `age-keygen` | For key generation and encrypted secrets. Scripts that only use `NRG_SECRET_<NAME>` environment variables can run without age. Get them from [age](https://github.com/FiloSottile/age). |
 | `docker` or `podman` | Deploying containers. It must be on the server, and on your machine when your script builds an image there. Scripts use `docker` unless they call `rt::set_runtime` to choose `podman` or `nerdctl` (see [Standard library](stdlib.md#stdruntime)). |
 
 You do not need `rsync` or `scp`. File upload and download use `ssh`.
@@ -211,7 +211,7 @@ A failed step shows up here even without `--verbose`, for example `step ssh_exec
 
 ## Deploy a container
 
-This is the script to start from when you ship a container to two servers. It deploys the image `ghcr.io/acme/shop` and serves it on `shop.example.com`:
+Replace the starter file with this script. Adapt the hosts, image name and domain to your deployment. It deploys the image `ghcr.io/acme/shop` and serves it on `shop.example.com`:
 
 ```rhai
 import "std/deploy" as deploy;
@@ -226,6 +226,8 @@ fn ship(tag) {
     });
 }
 ```
+
+For a first deploy, follow [the host setup instructions](deploy.md#before-the-first-deploy). Build from a local Dockerfile after logging in to the registry, or set both `skip_build: true` and `skip_push: true` for an image already in the registry.
 
 The dry run shows the order: lock, build, push, pull, set up the proxy (Caddy), start the new container on each host, switch traffic, remove the old one.
 
@@ -244,10 +246,10 @@ PLAN (dry run — no changes made):
   ...
   ssh     web1       docker run -d --restart unless-stopped --name 'shop-web-v1-<auto>' ...
   ...
-55 action(s), 2 host(s). 0 executed.
+56 action(s), 2 host(s). 0 executed.
 ```
 
-Read [Deploying containers](deploy.md) before the first real run. It covers the Dockerfile, registry login, server setup and rollback. Registry passwords are stored encrypted; see [Secrets](secrets.md).
+Read [Deploying containers](deploy.md) before the first real run. It covers the Dockerfile, registry login, server setup and rollback. See [Secrets](secrets.md) for how to supply registry credentials.
 
 ## Check your setup with nrg doctor
 
@@ -259,7 +261,7 @@ $ nrg doctor --host web1
 Energize Doctor
 
   ✓ Orchestration file found: /home/you/shop/Energize.rhai
-  ✓ [syntax only] /home/you/shop/Energize.rhai compiles (2 function(s) defined)
+  ✓ [syntax only] /home/you/shop/Energize.rhai compiles (1 function(s) defined)
 
   Tools:
   No deployment-specific checks declared (--checks FILE). Runtime compatibility unverified.

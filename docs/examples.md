@@ -19,7 +19,11 @@ Ready-made starting points for common apps and tasks. Copy one, change the names
 | `django` | A Django container, with Postgres and Redis | 8000 | `/health/` | `std/recipe` |
 | `nextjs` | A Next.js container (Postgres only if `DATABASE_URL` is set) | 3000 | `/api/health` | `std/recipe` |
 | `phoenix` | A Phoenix container, with Postgres | 4000 | `/health` | `std/recipe` |
-| `laravel` | A Laravel container, with MySQL and Redis | 8000 (set 9000 for FPM) | `/up` | `std/recipe` |
+| `laravel` | A Laravel container, with MySQL and Redis | 8000 (HTTP) | `/up` | `std/recipe` |
+
+Before deploying, replace the hosts, image repository and domain. The examples below use `10.0.0.3` for the database server’s private interface. Replace it with an address on that server that only the intended clients can reach. The web containers need database and Redis addresses reachable from their own network. An SSH alias on your laptop may resolve differently there. Restrict access to the [published ports](https://docs.docker.com/engine/network/port-publishing/).
+
+If your installed template uses a bare port such as `"5432": "5432"`, add the private address as shown below. Set `domain` to your public hostname for Caddy to request a certificate.
 
 The container templates all call `recipe::standard_deploy`. In order, it does this:
 
@@ -37,7 +41,7 @@ flowchart TD
     I --> J[After all hosts switch:<br/>remove the old containers]
 ```
 
-The deploy is fleet-atomic: if any host fails, every host goes back to the old version. The `release` template is for [directory releases](directory-releases.md) instead.
+During a failed rollout, nrg tries to put the old containers back. Registry logins and accessory changes are outside that rollback. See [recovery limits](safety.md#known-limits). The `release` template is for [directory releases](directory-releases.md) instead.
 
 ## Rails in containers
 
@@ -61,6 +65,7 @@ recipe::standard_deploy(#{
     registry_password: secret("REGISTRY_PASSWORD"),
     web_hosts:         ["web1", "web2"],
     db_host:           DB_HOST,
+    domain:            "shop.example.com",
     port:              3000,
     health_path:       "/up",
     envs: #{
@@ -71,7 +76,7 @@ recipe::standard_deploy(#{
     pre_deploy: "bin/rails db:migrate",
     accessories: [
         #{ name: SERVICE + "-db", image: "postgres:16",
-           ports: #{ "5432": "5432" },
+           ports: #{ "10.0.0.3:5432": "5432" },
            envs: #{ "POSTGRES_DB": SERVICE + "_production", "POSTGRES_USER": SERVICE,
                     "POSTGRES_PASSWORD": reveal(secret("DB_PASSWORD")) },
            volumes: #{ "shop-db-data": "/var/lib/postgresql/data" } },
@@ -81,7 +86,7 @@ recipe::standard_deploy(#{
 
 `pre_deploy` runs once, in a throwaway container started from the new image on the first web host. It runs before any traffic moves, and if it fails the deploy stops.
 
-The full template also adds `RAILS_LOG_TO_STDOUT`, `RAILS_SERVE_STATIC_FILES`, `REDIS_URL` and a Redis accessory.
+Set `DATABASE_URL` to the database you provisioned, using the same user, password and database name. Starting the database container does not guarantee it is ready for migrations. The full template also adds `RAILS_LOG_TO_STDOUT`, `RAILS_SERVE_STATIC_FILES`, `REDIS_URL` and a Redis accessory.
 
 What the file expects:
 
@@ -139,12 +144,12 @@ A dry run still reads from your hosts. It does not change anything. See [Dry run
 
 The other container templates differ in these ways:
 
-- Django: port 8000, health path `/health/`. Secrets: `REGISTRY_PASSWORD`, `DATABASE_URL`, `DJANGO_SECRET_KEY`, `DB_PASSWORD`. `pre_deploy` runs `migrate` and `collectstatic`.
+- Django: port 8000, health path `/health/`. Secrets: `REGISTRY_PASSWORD`, `DATABASE_URL`, `DJANGO_SECRET_KEY`, `DB_PASSWORD`. Run `collectstatic` in the image build or write to shared storage. Files written only to a migration container disappear when it exits.
 - Next.js: port 3000, health path `/api/health`. The only secret is `REGISTRY_PASSWORD`. If the `DATABASE_URL` environment variable is set, the template also starts a Postgres accessory (and needs `DB_PASSWORD`). The Prisma `pre_deploy` line is commented out; turn it on if you use Prisma.
 - Phoenix: port 4000, health path `/health`. Secrets: `REGISTRY_PASSWORD`, `DATABASE_URL`, `SECRET_KEY_BASE`, `DB_PASSWORD`. `pre_deploy` is `bin/migrate`. It has no Redis accessory.
-- Laravel: port 8000, health path `/up`. Secrets: `REGISTRY_PASSWORD`, `APP_KEY`, `DATABASE_URL`, `DB_PASSWORD`, `DB_ROOT_PASSWORD`. The database is MySQL. `pre_deploy` runs `migrate`, then caches config, routes and views.
+- Laravel: port 8000, health path `/up`. Secrets: `REGISTRY_PASSWORD`, `APP_KEY`, `DATABASE_URL`, `DB_PASSWORD`, `DB_ROOT_PASSWORD`. The database is MySQL. Use an HTTP server such as Octane for the health check. PHP-FPM alone speaks FastCGI. Build caches in the web container with its runtime environment, since the migration container is temporary.
 
-Each file lists its own required secrets in the header comment. Read it before you run.
+Check the environment variables your app reads before deploying. For Django, set `ALLOWED_HOSTS = os.environ["ALLOWED_HOSTS"].split(",")` in your production settings after importing `os`. Supply the app domain and `localhost` for the health check. For [Laravel's default database configuration](https://github.com/laravel/laravel/blob/12.x/config/database.php), set `DB_CONNECTION` to `mysql` and pass the `DATABASE_URL` secret as `DB_URL`. If you generated either starter with 0.4.0, update its `envs` map accordingly.
 
 ## Small recipes
 
@@ -185,13 +190,13 @@ import "std/healthcheck" as health;
 
 fn restart() {
     for host in global::HOSTS {
-        ssh_exec(host, "sudo -n systemctl restart shop");
+        ssh_step(host, "Restart shop", "sudo -n systemctl restart shop");
         health::wait_healthy_on_host(host, 3000, #{ path: "/up" });
     }
 }
 ```
 
-`ssh_exec` does not stop on a failing command, so check the result yourself (or use a function like this one) when a step must succeed.
+`ssh_step` throws if the restart fails. If you use `ssh_exec` instead, check the returned `.ok` yourself.
 
 **Tell Slack after a deploy.** The webhook URL is a secret, so nrg hides it in the plan.
 
@@ -220,6 +225,7 @@ fn login() {
 
 ```rhai
 fn maintenance_on() {
+    if !has_state("shop.target.web1") { throw "deploy shop first"; }
     caddy::proxy_maintenance("web1", "shop", true, #{ message: "Back soon." });
 }
 fn maintenance_off() {
