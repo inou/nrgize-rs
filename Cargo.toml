@@ -1,15 +1,26 @@
 [package]
-name = "nrg"
-version = "0.3.0"
+name = "nrgize"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.95"
 description = "Energize — a Rhai-scripted deployment toolkit: SSH orchestration, directory releases and optional health-gated container rollouts"
 license = "MIT"
 repository = "https://github.com/inou/nrgize-rs"
 homepage = "https://github.com/inou/nrgize-rs"
+documentation = "https://inou.github.io/nrgize-rs/"
 readme = "README.md"
+include = [
+    "/src/**/*.rs", "/lib/**/*.rhai", "/README.md", "/LICENSE", "/CHANGELOG.md",
+    # Integration tests also check the docs, examples and installers.
+    "/tests/*.rs", "/docs/**/*.md", "/CONTRIBUTING.md", "/examples/rehearsal/",
+    "/scripts/install.sh", "/scripts/bump-formula.py", "/Formula/nrg.rb",
+]
 keywords = ["deploy", "docker", "orchestration", "ssh", "rhai"]
 categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "nrg"
+path = "src/main.rs"
 
 [dependencies]
 libc = "0.2"

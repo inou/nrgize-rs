@@ -20,7 +20,13 @@ See the [Bunny volume checks](docs/stdlib.md#protecting-a-persistent-volume) and
 
 ## Installation
 
-Install the latest release with the script:
+With Rust 1.95 or newer, install the `nrgize` crate from crates.io. It provides the `nrg` command.
+
+```bash
+cargo install nrgize --locked
+```
+
+Or download a prebuilt binary with the install script:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/inou/nrgize-rs/main/scripts/install.sh | sh
@@ -38,12 +44,6 @@ Or pin it per project with [mise](https://mise.jdx.dev):
 
 ```bash
 mise use --pin github:inou/nrgize-rs
-```
-
-Or build from source with Cargo:
-
-```bash
-cargo install --git https://github.com/inou/nrgize-rs
 ```
 
 Check it worked with `nrg --version`. For checksums, pinning a version and the optional tools, see [Getting started](docs/getting-started.md#install).

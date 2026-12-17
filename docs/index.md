@@ -72,6 +72,14 @@ Upgrading from 0.1.x? See the [0.2.0 notes](releases/v0.2.0.md).
 
 ## Install
 
+With Cargo (Rust 1.95 or newer), install the `nrg` command from crates.io.
+
+```bash
+cargo install nrgize --locked
+```
+
+Or download a prebuilt binary.
+
 ```bash
 curl -fsSL https://raw.githubusercontent.com/inou/nrgize-rs/main/scripts/install.sh | sh
 ```

@@ -317,7 +317,6 @@ What `nrg` does not do:
 - **Transactions are only as good as your undo code.** `transaction()` runs your `on_rollback` code in reverse order after a failure, and carries on if one of them fails. Steps without an `on_rollback` are not undone. Ctrl-C is checked between operations, not in the middle of one.
 - **`docker_cleanup` works on the whole host.** It runs `container prune -f` and `image prune -f`: it removes all stopped containers and all dangling images on the host, for every service. Call it only where that is acceptable.
 - **A dry run does not prove a deploy will work.** It reads from your hosts but does not check disk space, permissions or the network path for a real transfer. See [Dry run](dry-run.md) and [Testing a deploy](rehearsal.md).
-- **The crate is not on crates.io.** `cargo install nrg` does not work. See [Getting started](getting-started.md) for the supported ways to install.
 
 ## Next
 

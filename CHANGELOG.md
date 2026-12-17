@@ -8,8 +8,14 @@ The full release notes for each tag live in [`docs/releases/`](docs/releases/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-17
+
+The Cargo package is now called `nrgize`. The command remains `nrg`.
+[v0.4.0 notes](docs/releases/v0.4.0.md).
+
 ### Added
 
+- Install the CLI from crates.io with `cargo install nrgize --locked`.
 - Pin the attached Bunny volume instance and region before changing images. Optionally require a data marker after rollout.
 - Automate local Onrush SQLite backups, migration rehearsal and restore to a fresh file with `std/sqlite`.
 
@@ -232,7 +238,8 @@ release was published, see 0.1.3). See [v0.1.2 notes](docs/releases/v0.1.2.md).
 - Secrets and remote builds use private temporary files; decrypted files are published only
   after authentication succeeds; replay and compensation redaction improved.
 
-[Unreleased]: https://github.com/inou/nrgize-rs/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/inou/nrgize-rs/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/inou/nrgize-rs/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/inou/nrgize-rs/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/inou/nrgize-rs/compare/v0.1.5...v0.2.0
 [0.1.5]: https://github.com/inou/nrgize-rs/compare/v0.1.4...v0.1.5

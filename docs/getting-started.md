@@ -49,17 +49,23 @@ mise use --pin github:inou/nrgize-rs
 
 mise downloads the release build for your system, and `--pin` writes the exact version instead of `latest`. `nrg` is then on your `PATH` inside the project folder if your shell has mise activated; otherwise run it as `mise exec -- nrg`.
 
-With Cargo (Rust 1.95 or newer):
+With Cargo (Rust 1.95 or newer), install the `nrgize` crate from crates.io. The executable is called `nrg`.
 
 ```bash
-cargo install --git https://github.com/inou/nrgize-rs
+cargo install nrgize --locked
+```
+
+To try the latest changes on GitHub instead, run
+
+```bash
+cargo install --git https://github.com/inou/nrgize-rs --locked
 ```
 
 Check that it works:
 
 ```console
 $ nrg --version
-nrg 0.3.0
+nrg 0.4.0
 ```
 
 ### Homebrew troubleshooting
