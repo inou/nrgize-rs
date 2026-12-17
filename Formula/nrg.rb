@@ -5,28 +5,28 @@
 class Nrg < Formula
   desc "Rhai-scripted SSH deploys with optional health-gated rollouts"
   homepage "https://github.com/inou/nrgize-rs"
-  version "0.3.0"
+  version "0.4.0"
   license "MIT"
 
   on_macos do
     on_arm do
       url "https://github.com/inou/nrgize-rs/releases/download/v#{version}/nrg-aarch64-apple-darwin.tar.gz"
-      sha256 "030aa4bf1885d951385403d9300d5c65c60566b698f6a241bd29884674a25a7f"
+      sha256 "b4ff7fcffe8d8493a74485a0f675428437bb32d057eb29e9cadc02685abe3af2"
     end
     on_intel do
       url "https://github.com/inou/nrgize-rs/releases/download/v#{version}/nrg-x86_64-apple-darwin.tar.gz"
-      sha256 "2acff6ad935e178dc267f4e216de2ad92f7e96c80c96bfddaebefc59cf3c0fe6"
+      sha256 "4002f453bcca837b91f0ebc239f9615ab73f01d46de66e163dc5f8e34b0c1659"
     end
   end
 
   on_linux do
     on_arm do
       url "https://github.com/inou/nrgize-rs/releases/download/v#{version}/nrg-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "3f8f7f25210e7db7a88f998d630bad11c39e7e16900cf404225110cc5194d13c"
+      sha256 "8809ac45b0e0d684ea7ff29b8ddddeb35d583e5a1aafe9ae626f96af1d9fe893"
     end
     on_intel do
       url "https://github.com/inou/nrgize-rs/releases/download/v#{version}/nrg-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "2322d7c6c893c68cd61779bdbe6c4b7d26bddc5ff9cec738304d44a666a63024"
+      sha256 "935ba1137716504348b6691a336351fa093a02206bddb49a40eaab6b920074c4"
     end
   end
 
