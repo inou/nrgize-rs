@@ -20,5 +20,6 @@ pub fn register_builtins(engine: &mut Engine, ctx: SharedCtx) {
     http::register(engine, ctx.clone());
     probe::register(engine, ctx.clone());
     state::register(engine, ctx.clone());
+    crate::engine::releases::register(engine, ctx.clone());
     util::register(engine, ctx);
 }

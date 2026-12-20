@@ -25,6 +25,9 @@ pub struct RunArgs {
     /// Show the plan of side effects without executing (no lock, no state writes).
     #[arg(long)]
     pub dry_run: bool,
+    /// Emit the redacted dry-run plan as JSON.
+    #[arg(long, requires = "dry_run")]
+    pub json: bool,
 
     /// Give up waiting for the state lock after this many seconds (another `nrg` run holding it
     /// is reported as an error instead of blocking forever). Default: wait indefinitely.
@@ -45,6 +48,7 @@ pub fn execute(args: &RunArgs) -> i32 {
         }
     };
     let meta = AuditMeta {
+        json: args.json,
         command: "run",
         target: Some(&args.target),
         args: &args.fn_args,

@@ -17,7 +17,7 @@
 // Set DEPLOY_TAG to an immutable tag for rollback (defaults to latest).
 //
 // SECRET NOTE: pass the raw Secret to the recipe's registry_password (off-argv
-// --password-stdin); reveal() secrets only when placing them into the env map.
+// --password-stdin); pass secrets directly in the app env map.
 // =============================================================================
 
 import "std/recipe" as recipe;
@@ -42,9 +42,9 @@ recipe::standard_deploy(#{
         "RAILS_ENV":                "production",
         "RAILS_LOG_TO_STDOUT":      "1",
         "RAILS_SERVE_STATIC_FILES": "1",
-        "DATABASE_URL":             reveal(secret("DATABASE_URL")),
+        "DATABASE_URL":             secret("DATABASE_URL"),
         "REDIS_URL":                env_or("REDIS_URL", "redis://" + recipe::db_hostname(DB_HOST) + ":6379/0"),
-        "SECRET_KEY_BASE":          reveal(secret("SECRET_KEY_BASE")),
+        "SECRET_KEY_BASE":          secret("SECRET_KEY_BASE"),
     },
     // Migrations run ONCE on the NEW image, before any traffic switches; a failure aborts.
     pre_deploy: "bin/rails db:migrate",

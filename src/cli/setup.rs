@@ -185,6 +185,7 @@ pub fn execute(args: &SetupArgs) -> i32 {
 
     let audit_args: Vec<String> = args.hosts.iter().map(|h| format!("--host={h}")).collect();
     let meta = AuditMeta {
+        json: false,
         command: "setup",
         target: None,
         args: &audit_args,

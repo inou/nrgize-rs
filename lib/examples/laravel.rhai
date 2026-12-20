@@ -33,11 +33,11 @@ recipe::standard_deploy(#{
     envs: #{
         "APP_ENV":          "production",
         "APP_DEBUG":        "false",
-        "APP_KEY":          reveal(secret("APP_KEY")),
+        "APP_KEY":          secret("APP_KEY"),
         "APP_URL":          env_or("APP_URL", "https://" + DOMAIN),
         "LOG_CHANNEL":      "stderr",
         "DB_CONNECTION":    "mysql",
-        "DB_URL":           reveal(secret("DATABASE_URL")),
+        "DB_URL":           secret("DATABASE_URL"),
         "REDIS_HOST":       recipe::db_hostname(DB_HOST),
         "REDIS_PORT":       "6379",
         "CACHE_STORE":      "redis",

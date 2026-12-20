@@ -38,30 +38,21 @@ fn runtime_cmd(ctx: &RunCtx) -> String {
         .unwrap_or_else(|| "docker".to_string())
 }
 
-/// Classify a non-zero probe exit: a genuine "no such object/container/image" is a legitimate
-/// ABSENT answer; anything else (ssh failure exit 255, missing CLI exit 127, auth, timeout) is a
-/// probe that FAILED TO RUN and must surface as an error, never be mistaken for "not running".
-///
-/// A missing CLI exits 127 with a shell message like
-/// `docker: command not found` (bash) or `sh: docker: not found` (dash/POSIX sh) — both contain
-/// the substring "not found", which a naive text match would misclassify as "container absent"
-/// instead of "the runtime isn't even installed on this host". exit 127 is checked FIRST and
-/// unconditionally errors, regardless of stderr wording (a shell's exact phrasing isn't a stable
-/// contract to match text against; even if some shell used a different exit code for
-/// "command not found", the fail-safe direction is already preserved — the ONLY remaining path
-/// to `Ok(false)` below is a "no such" match, so an unrecognized error still throws instead of
-/// silently reporting absent). "no such" reliably covers Docker's and Podman's real
-/// container-absent responses (`No such container`, `no such container`). Podman's
-/// absent-IMAGE wording (`image not known`) does NOT contain "no such" —
-/// handled separately in `real_image_id` below, scoped to the image probe only, since that
-/// phrasing is specific to `image inspect` and shouldn't be folded into this shared classifier
-/// that container probes use too. A negative exit code — this codebase's
-/// own sentinel for "not a real process exit" (a LOCAL spawn/wait failure or an option-injection
-/// rejection; a signal-killed process is now reported via a POSITIVE `128 + signal` code instead
-/// — see `RealRunner`'s `exit_code_of` — so it falls through to the generic non-zero-exit error below, not here)
-/// — is checked first for the same reason: a local spawn failure's message can ALSO contain
-/// "no such" (e.g. "No such file or directory" when ssh itself isn't installed on the machine
-/// running nrg), which would otherwise be misclassified the same way.
+/// Only an explicit object absence is idempotent. Missing sockets, executables
+/// and transport failures say nothing about the remote container.
+pub fn missing_container(code: i64, stderr: &str) -> bool {
+    if !matches!(code, 1 | 125) {
+        return false;
+    }
+    let message = stderr.trim().to_ascii_lowercase();
+    message.contains("no such container:") || message.ends_with("no such container")
+}
+
+pub fn missing_object(code: i64, stderr: &str) -> bool {
+    missing_container(code, stderr)
+        || (matches!(code, 1 | 125) && stderr.to_ascii_lowercase().contains("no such object:"))
+}
+
 fn probe_absent_or_err(what: &str, out: &RawOutput) -> Result<bool, Box<EvalAltResult>> {
     if out.exit_code < 0 {
         // -1 is this codebase's own sentinel for
@@ -92,8 +83,7 @@ fn probe_absent_or_err(what: &str, out: &RawOutput) -> Result<bool, Box<EvalAltR
         )
         .into());
     }
-    let err = out.stderr.to_lowercase();
-    if err.contains("no such") {
+    if missing_object(out.exit_code, &out.stderr) {
         return Ok(false); // probe ran and reported the entity absent
     }
     Err(format!(
@@ -136,7 +126,10 @@ fn real_image_id(
     let out = runner.run_ssh(host, &cmd);
     if out.exit_code == 0 {
         Ok(out.stdout.trim().to_string())
-    } else if out.stderr.to_lowercase().contains("image not known") {
+    } else if matches!(out.exit_code, 1 | 125)
+        && (out.stderr.to_lowercase().contains("image not known")
+            || out.stderr.to_lowercase().contains("no such image:"))
+    {
         // Podman's real absent-image wording (confirmed against containers/storage's
         // `ErrImageUnknown = "image not known"`) doesn't contain "no
         // such", so the shared `probe_absent_or_err` classifier below wouldn't catch it — a
@@ -332,6 +325,7 @@ fn scan_free_port(ctx: &RunCtx, host: &str, base: i64) -> Result<i64, Box<EvalAl
 }
 
 pub fn register(engine: &mut Engine, ctx: SharedCtx) {
+    engine.register_fn("runtime_container_absent", missing_container);
     // container_running(host, name) -> bool
     // A read of the host's real state in both modes. A probe that fails to run throws in a live
     // run; in a dry run it is noted in the plan and answered as absent.

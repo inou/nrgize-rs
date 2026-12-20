@@ -21,6 +21,7 @@
 //       accessories: [ #{ name: "myapp-db", image: "postgres:16", ports: #{...}, envs: #{...} } ],
 //   });
 
+import "std/deploy_config" as deploy_config;
 import "std/runtime" as rt;
 import "std/deploy" as deploy;
 import "std/registry" as registry;
@@ -68,6 +69,32 @@ fn standard_deploy(cfg) {
         throw "standard_deploy: cfg.accessories is set but 'db_host' is missing.";
     }
 
+    let dcfg = #{};
+    for k in cfg.keys() {
+        if !global::STANDARD_DEPLOY_OWN_KEYS.contains(k) {
+            dcfg[k] = cfg[k];
+        }
+    }
+    // `port` is standard_deploy's own naming convenience, renamed to deploy()'s
+    // `container_port` — it's on the denylist above precisely so it does NOT ALSO forward
+    // under its own name (deploy() has no `port` key of its own).
+    if cfg.contains("port") { dcfg.container_port = cfg.port; }
+
+    if cfg.web_hosts.is_empty() { throw "standard_deploy: empty hosts array"; }
+    deploy_config::validate_hosts(cfg.web_hosts, cfg.service);
+    deploy_config::validate_options(dcfg, cfg.web_hosts.len(), cfg.service);
+    if dcfg.contains("envs") { deploy_config::prepare_env(dcfg.envs); }
+    if cfg.contains("accessories") {
+        for a in cfg.accessories {
+            for k in ["name", "image"] {
+                if !a.contains(k) {
+                    throw "standard_deploy: an entry in cfg.accessories is missing required key '" +
+                          k + "'.";
+                }
+            }
+        }
+    }
+
     let runtime = if cfg.contains("runtime") { cfg.runtime } else { "auto" };
     rt::set_runtime(runtime);
 
@@ -97,15 +124,6 @@ fn standard_deploy(cfg) {
     if cfg.contains("accessories") && !cfg.accessories.is_empty() {
         print("\n--- Accessories ---");
         for a in cfg.accessories {
-            // Each accessory map's own required keys (name, image) are validated here too,
-            // one level below the top-level cfg keys, so a malformed entry fails with a clear
-            // message instead of an opaque error deep in an unrelated module.
-            for k in ["name", "image"] {
-                if !a.contains(k) {
-                    throw "standard_deploy: an entry in cfg.accessories is missing required key '" +
-                          k + "'.";
-                }
-            }
             let acfg = #{
                 ports:   if a.contains("ports") { a.ports } else { #{} },
                 envs:    if a.contains("envs") { a.envs } else { #{} },
@@ -118,25 +136,6 @@ fn standard_deploy(cfg) {
             deploy::accessory_run(cfg.db_host, a.name, a.image, acfg);
         }
     }
-
-    // 3. Zero-downtime rolling deploy. pre_deploy (e.g. migrations) runs ONCE on the NEW image.
-    //
-    // Structural note: the forwarding step is a DENYLIST, not an allowlist. An allowlist of
-    // deploy() cfg keys has to be hand-updated every time deploy() grows a key, and a missed key
-    // is silently ignored with no error. Instead, forward every cfg key EXCEPT standard_deploy's own ~11
-    // (`STANDARD_DEPLOY_OWN_KEYS` above) — so any FUTURE deploy() cfg key forwards automatically,
-    // with no change needed here. deploy() itself already supplies every default (container_port,
-    // envs, health_path, ...) for whatever's absent from dcfg, so nothing needs re-defaulting here.
-    let dcfg = #{};
-    for k in cfg.keys() {
-        if !global::STANDARD_DEPLOY_OWN_KEYS.contains(k) {
-            dcfg[k] = cfg[k];
-        }
-    }
-    // `port` is standard_deploy's own naming convenience, renamed to deploy()'s
-    // `container_port` — it's on the denylist above precisely so it does NOT ALSO forward
-    // under its own name (deploy() has no `port` key of its own).
-    if cfg.contains("port") { dcfg.container_port = cfg.port; }
 
     deploy::deploy(cfg.web_hosts, full_image, service, dcfg);
 

@@ -699,3 +699,13 @@ Under `--dry-run`, `create_app` returns an empty map, so `app.id` is `()`. Do no
 - [Deploying containers](deploy.md): `std/deploy` in a full walkthrough.
 - [Builtins](builtins.md): the functions that are always available, with no import.
 - [Dry run](dry-run.md): what a plan shows and what it cannot.
+
+## Deployment helper modules
+
+Use `std/deploy` for the complete lifecycle. These helpers implement individual parts of it and do not take deployment locks themselves.
+
+- `std/docker::validate_env_entry(key, value)` checks an entry before writing a container environment file.
+- `std/deploy_config` provides `validate_hosts`, `validate_options` and `prepare_env`. The last returns both a live environment and a snapshot with secret references.
+- `std/retention` provides `extract_version`, `extract_repo` and `protected_tags` for image retention.
+- `std/accessories` implements the accessory functions also available through `std/deploy`.
+- `std/migration` provides `probe_schema_version`, `check_schema_version_for_undo` and `run_saved_undo`. The last can change the database. Use the guarded rollback workflow in [Container deploys](deploy.md).

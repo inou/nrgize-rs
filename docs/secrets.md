@@ -78,6 +78,21 @@ flowchart TD
 
 The variable name is the key in upper case, so `secret("db_password")` reads `NRG_SECRET_DB_PASSWORD`. The `.energize/secrets*` files match the name exactly, so use the same case there.
 
+## Secrets in deployment history
+
+Pass tagged secrets directly in the application environment. Each snapshot saves the name and resolves the current value again on rollback. A missing secret stops the rollout.
+
+```rhai
+import "std/deploy" as deploy;
+fn ship(tag) {
+    deploy::deploy(["web1"], "ghcr.io/acme/shop:" + tag, "shop", #{
+        envs: #{ DATABASE_URL: secret("DATABASE_URL") },
+    });
+}
+```
+
+Strings produced with `reveal`, including assembled URLs, remain strings in state. Protect old snapshots too. Set `NRG_STATE_ENCRYPT=1` with the project age key pair available to encrypt the entire state file and its backup on the next successful state write. Later runs recognize encrypted files automatically. Keep both keys available to writers and securely back up the identity. Losing it prevents recovery. Audit logs and the run journal stay local and use redaction.
+
 ## In CI
 
 CI usually has no `.nrg-key`. Give it the plaintext in an environment variable instead:

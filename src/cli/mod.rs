@@ -2,9 +2,11 @@ pub mod app;
 pub mod audit;
 pub mod doctor;
 pub mod exec;
+pub mod history;
 pub mod init;
 pub mod lock;
 pub mod logs;
+pub mod reconcile;
 pub mod rehearse;
 pub mod remove;
 pub mod rollback;
@@ -14,6 +16,7 @@ pub mod setup;
 pub mod ssh;
 pub mod status;
 pub mod tasks;
+pub mod validate;
 
 use clap::{Parser, Subcommand};
 
@@ -36,6 +39,12 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Inspect route and container consistency and optionally clear verified journals.
+    Reconcile(reconcile::ReconcileArgs),
+    /// Check a trusted deploy script or task with dry-run semantics (read probes run).
+    Validate(validate::ValidateArgs),
+    /// List retained releases without exposing their configuration.
+    History(history::HistoryArgs),
     /// Validate recipe contracts, or execute them in a fresh local temporary workspace
     Rehearse(rehearse::RehearseArgs),
     /// Call a function defined in the Rhai orchestration file

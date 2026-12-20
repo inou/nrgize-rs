@@ -108,6 +108,12 @@ pub fn execute(args: &RemoveArgs) -> i32 {
         return 0;
     }
 
+    if args.purge_state {
+        if let Err(e) = store.check_writable() {
+            eprintln!("Error: {e}");
+            return 1;
+        }
+    }
     let mut remote_locks = Vec::new();
     let mut ordered = hosts.clone();
     ordered.sort();
@@ -157,7 +163,11 @@ pub fn execute(args: &RemoveArgs) -> i32 {
             // multi-host service; purging the global keys in that case would make `nrg status`
             // report "no deploy recorded" for a service a DIFFERENT host is still running and
             // serving traffic on, with no way to tell that host apart afterward.
-            let purge_globals = recorded_hosts.iter().all(|h| removed_hosts.contains(h));
+            // An interrupted first deploy may have a journal before its
+            // first target exists. Never purge another host's recovery data.
+            let purge_globals = super::status::status_hosts(&store, &args.service)
+                .iter()
+                .all(|h| removed_hosts.contains(h));
             if let Err(e) = purge_state(&mut store, &args.service, &removed_hosts, purge_globals) {
                 eprintln!("State purge failed: {e}");
                 return 1;
@@ -213,7 +223,9 @@ fn remove_container(
             .to_string();
         return Err(format!("unreachable: {msg}"));
     }
-    if out.exit_code != 0 && !out.stderr.to_lowercase().contains("no such") {
+    if out.exit_code != 0
+        && !crate::engine::builtins::probe::missing_container(out.exit_code, &out.stderr)
+    {
         let msg = out
             .stderr
             .lines()
@@ -245,6 +257,10 @@ fn purge_state(
             if purge_globals {
                 [
                     "version",
+                    "history",
+                    "release_hosts",
+                    "pre_deploy_probe",
+                    "undone_images",
                     "image",
                     "prev",
                     "prev_config",
@@ -268,7 +284,28 @@ fn purge_state(
         })
         .cloned()
         .collect::<Vec<_>>();
-    store.purge(&deleted)
+    let mut values = std::collections::BTreeMap::new();
+    if !purge_globals {
+        let key = format!("{service}.history");
+        if store.get(&key).is_some() {
+            let mut history = crate::engine::releases::History::load(store, service)?;
+            history.hosts.retain(|h, _| !removed_hosts.contains(h));
+            values.insert(
+                key,
+                serde_json::to_string(&history).map_err(|e| e.to_string())?,
+            );
+        }
+        let key = format!("{service}.release_hosts");
+        if let Some(raw) = store.get(&key) {
+            let mut hosts: Vec<String> = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            hosts.retain(|h| !removed_hosts.contains(h));
+            values.insert(
+                key,
+                serde_json::to_string(&hosts).map_err(|e| e.to_string())?,
+            );
+        }
+    }
+    store.purge(values, &deleted)
 }
 
 #[cfg(test)]

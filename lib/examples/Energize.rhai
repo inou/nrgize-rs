@@ -9,9 +9,9 @@
 // PORT NOTE (Starlark -> Rhai):
 //   - `load("lib/x.star", "fn")` becomes `import "std/x" as x;` + `x::fn(...)`.
 //   - Keyword args become a single config map: deploy(hosts, image, service, #{...}).
-//   - Secrets are a Secret type: they CANNOT be concatenated into a string. Put a
-//     reveal(secret("X")) into an env map (revealed plaintext, still redacted in traces),
-//     but pass the raw Secret to registry_login (it streams it to --password-stdin off-argv).
+//   - Pass secret("X") directly in app envs to save a reference for rollback.
+//     Use reveal() only when composing a string. Protect state containing such strings.
+//     Pass the raw Secret to registry_login for streaming via --password-stdin.
 
 import "std/runtime" as rt;
 import "std/deploy" as deploy;
@@ -83,7 +83,7 @@ deploy::deploy(WEB_HOSTS, FULL_IMAGE, SERVICE, #{
         "DATABASE_URL":     "postgres://" + SERVICE + ":" + DB_PASSWORD + "@" + DB_HOSTNAME + ":5432/" + SERVICE + "_production",
         "REDIS_URL":        "redis://" + DB_HOSTNAME + ":6379/0",
         "RAILS_ENV":        "production",
-        "SECRET_KEY_BASE":  reveal(secret("SECRET_KEY_BASE")),
+        "SECRET_KEY_BASE":  secret("SECRET_KEY_BASE"),
     },
     health_path: "/up",
     // Migrations run ONCE in a throwaway container built on the NEW image (not an exec into the

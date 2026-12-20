@@ -109,7 +109,7 @@ fn framework_starters_plan_deployments_with_private_accessories() {
         // in-memory deployment config without printing them or writing state.
         let env_check = match template {
             "laravel" => {
-                r#"cfg.DB_CONNECTION == "mysql" && cfg.DB_URL == reveal(secret("DATABASE_URL"))"#
+                r#"cfg.DB_CONNECTION == "mysql" && cfg.DB_URL.secret_ref == "DATABASE_URL""#
             }
             "django" => r#"cfg.ALLOWED_HOSTS == "myapp.example.com,localhost""#,
             "phoenix" => r#"cfg.PHX_HOST == deployed.domain"#,

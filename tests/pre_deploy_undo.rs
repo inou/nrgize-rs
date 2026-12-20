@@ -966,10 +966,10 @@ fn undo_is_skipped_when_removing_a_new_container_fails() {
 #[test]
 fn a_flag_left_by_an_earlier_deploy_in_the_same_run_does_not_suppress_the_next_undo() {
     // First deploy: web1's restore fails (flag set, no undo). Second deploy in the SAME script
-    // run: the flags are reset first, so its undo still runs.
+    // run after manual reconciliation: the flags are reset first, so its undo still runs.
     let call = "deploy::deploy([\"web1\", \"web2\"], \"ghcr.io/org/app:v9\", \"app\", #{ container_port: 3000, skip_build: true, skip_push: true, skip_lock: true, health_attempts: 1, health_interval: 0, pre_deploy: \"bin/rails db:migrate\", pre_deploy_undo: \"bin/rails db:rollback\" });";
     let script = format!(
-        "import \"std/deploy\" as deploy;\nfn once() {{ {call} }}\ntry {{ once(); }} catch (e) {{ print(\"FIRST-FAILED\"); }}\ntry {{ once(); }} catch (e) {{ print(\"SECOND-FAILED\"); }}\n"
+        "import \"std/deploy\" as deploy;\nfn once() {{ {call} }}\ntry {{ once(); }} catch (e) {{ print(\"FIRST-FAILED\"); }}\nstate_del(\"app.transition.web1\");\ntry {{ once(); }} catch (e) {{ print(\"SECOND-FAILED\"); }}\n"
     );
     let p = Project::new(&script);
     p.knob("web2_unhealthy");
@@ -1590,5 +1590,76 @@ fn every_undo_refusal_comes_before_hook_pre_deploy_and_releases_the_lock() {
             .unwrap()
             .contains("rmdir '/tmp/nrg-deploy-lock-app'"),
         "lock released"
+    );
+}
+
+#[test]
+fn transition_on_last_host_blocks_every_mutation() {
+    let p = Project::new(&format!(
+        "state_set(\"app.transition.web2\", \"pending\");\n{}",
+        deploy_script(BOTH, IMAGE)
+    ));
+    let o = p.run(&["exec"]);
+    assert!(
+        !o.status.success() && text(&o).contains("Unreconciled"),
+        "{}",
+        text(&o)
+    );
+    assert!(p.log().is_empty(), "{:?}", p.log());
+}
+
+#[test]
+fn rolling_back_one_host_at_a_time_keeps_the_same_target() {
+    let p = Project::new(&format!(
+        "{}\n{}",
+        deploy_to(WEB12, "", "app:v1", true),
+        deploy_to(WEB12, "", "app:v2", false)
+    ));
+    deploy_all(&p);
+    for host in ["web1", "web2"] {
+        let n = p.log().len();
+        let o = p.run(&["rollback", "app", "--host", host]);
+        assert!(o.status.success(), "{}", text(&o));
+        assert!(
+            p.log()[n..].iter().any(|l| l.contains("pull 'app:v1'")),
+            "{:?}",
+            &p.log()[n..]
+        );
+    }
+}
+
+#[test]
+fn repeated_release_keeps_the_saved_rollback_image() {
+    let p = Project::new(&format!(
+        "{}\n{}\n{}",
+        deploy_to(WEB1, "", "app:v1", true),
+        deploy_to(WEB1, "", "app:v2", false),
+        deploy_to(WEB1, "keep_images: 0,", "app:v2", false)
+    ));
+    fs::write(
+        p.dir.path().join("bin/ssh"),
+        FAKE_SSH.replace(
+            "case \"$cmd\" in",
+            "case \"$cmd\" in\n *'docker images '*) printf 'v1|1\\nv2|2\\nv0|0\\n' ;;",
+        ),
+    )
+    .unwrap();
+    deploy_all(&p);
+    let commands = p.log().join("\n");
+    assert!(commands.contains("rmi 'app:v0'"));
+    assert!(!commands.contains("rmi 'app:v1'"));
+}
+
+#[test]
+fn missing_runtime_socket_must_not_purge_state() {
+    let p = Project::new("state_set(\"app.target.web1\",\"localhost:3000\");");
+    deploy_all(&p);
+    fs::write(p.dir.path().join("bin/ssh"),FAKE_SSH.replace("case \"$cmd\" in","case \"$cmd\" in\n *'docker rm '*) echo 'dial unix docker.sock: no such file or directory' >&2; exit 1 ;;")).unwrap();
+    let o = p.run(&["remove", "app", "--yes", "--purge-state"]);
+    assert!(!o.status.success(), "{}", text(&o));
+    assert!(
+        fs::read_to_string(p.dir.path().join(".energize/state.json"))
+            .unwrap()
+            .contains("app.target.web1")
     );
 }

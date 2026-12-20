@@ -31,6 +31,10 @@ pub struct RollbackArgs {
     #[arg(long)]
     pub image: Option<String>,
 
+    /// Restore the latest snapshot of a version or a specific #ID.
+    #[arg(long, conflicts_with = "image")]
+    pub to: Option<String>,
+
     /// After the containers are back on the previous image, also undo the migration of the release
     /// being rolled back, using the `pre_deploy_undo` that release was deployed with. Refused
     /// (before anything is touched) when that release has none saved.
@@ -45,6 +49,9 @@ pub struct RollbackArgs {
     /// Show the plan of side effects without executing (no lock, no state writes).
     #[arg(long)]
     pub dry_run: bool,
+    /// Emit the redacted dry-run plan as JSON.
+    #[arg(long, requires = "dry_run")]
+    pub json: bool,
 
     /// Give up waiting for the state lock after this many seconds (another `nrg` run holding it
     /// is reported as an error instead of blocking forever). Default: wait indefinitely.
@@ -95,10 +102,18 @@ pub fn execute(args: &RollbackArgs) -> i32 {
     if let Some(img) = &args.image {
         audit_args.push(format!("--image={img}"));
     }
+    if let Some(to) = &args.to {
+        if to.trim().is_empty() {
+            eprintln!("--to cannot be empty");
+            return 2;
+        }
+        audit_args.push(format!("--to={to}"));
+    }
     if args.undo_pre_deploy {
         audit_args.push("--undo-pre-deploy".to_string());
     }
     let meta = AuditMeta {
+        json: args.json,
         command: "rollback",
         target: Some(&args.service),
         args: &audit_args,
@@ -143,6 +158,12 @@ pub fn execute(args: &RollbackArgs) -> i32 {
                     "a --host value cannot be empty or blank (got {bad:?}); pass a real host \
                      alias or address."
                 ));
+            }
+            if let Some(to) = &args.to {
+                ctx.session
+                    .lock()
+                    .unwrap()
+                    .insert("nrg.rollback.to".into(), to.clone());
             }
             crate::engine::eval::run_rollback(
                 &hosts,

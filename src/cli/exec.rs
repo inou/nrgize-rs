@@ -42,6 +42,9 @@ pub struct ExecArgs {
     /// Show the plan of side effects without executing (no lock, no state writes).
     #[arg(long)]
     pub dry_run: bool,
+    /// Emit the redacted dry-run plan as JSON.
+    #[arg(long, requires = "dry_run")]
+    pub json: bool,
 
     /// Give up waiting for the state lock after this many seconds (another `nrg` run holding it
     /// is reported as an error instead of blocking forever). Default: wait indefinitely.
@@ -89,6 +92,7 @@ pub fn resolve_file(explicit: &Option<String>, hint: &str) -> Result<String, Str
 /// Identifies the invocation for the audit trail (`src/audit.rs`) — everything about *which*
 /// command ran that isn't already covered by `path`/`dry_run`.
 pub struct AuditMeta<'a> {
+    pub json: bool,
     /// `"exec"` or `"run"`.
     pub command: &'a str,
     /// The called function name, for `nrg run`; `None` for `nrg exec`.
@@ -146,10 +150,23 @@ pub fn execute_with(
         }
     };
     if dry_run {
-        print!(
-            "{}",
-            crate::engine::plan::render_plan(&plan.lock().unwrap())
-        );
+        let actions = plan.lock().unwrap();
+        if meta.json {
+            println!(
+                "{}",
+                serde_json::json!({"schema_version":1,"status":if code==0 {"planned"} else {"failed"},
+                "execution_verified":false,"actions":&*actions})
+            );
+        } else if meta.command == "validate" {
+            if code == 0 {
+                println!(
+                    "Validation passed (dry run, {} planned actions)",
+                    actions.len()
+                );
+            }
+        } else {
+            print!("{}", crate::engine::plan::render_plan(&actions));
+        }
     } else {
         // Dry runs write no state and take no lock (see `wire_run`); the audit trail follows
         // the same "plan touches nothing on disk" contract and only records LIVE runs.
@@ -344,6 +361,7 @@ pub fn wire_run(
     }
     .with_dest(dest);
 
+    store.check_writable()?;
     let mode = if dry_run {
         crate::engine::context::EffectMode::DryRun
     } else {
@@ -390,6 +408,7 @@ pub fn execute(args: &ExecArgs) -> i32 {
         }
     };
     let meta = AuditMeta {
+        json: args.json,
         command: "exec",
         target: None,
         args: &[],

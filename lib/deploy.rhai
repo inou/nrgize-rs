@@ -1,41 +1,13 @@
 // deploy.rhai — Fleet-atomic, zero-downtime deployment orchestration.
 //
-// TRUE FLEET-ATOMIC design: the WHOLE rolling fleet runs inside a
-// SINGLE transaction(). If ANY host fails mid-roll, the transaction unwinds the
-// compensations registered so far — restoring every already-switched host's
-// proxy to its OLD target and removing the new containers — so the fleet is
-// never left half-deployed.
+// Validate and lock every host before building, pushing or pulling.
+// One transaction covers the migration, proxy switches and batch gates.
+// A failure unwinds the switches before any migration compensation runs.
+// Interrupted or uncertain switches leave a journal for reconciliation.
 //
-// Lifecycle:
-//
-//   OUTSIDE the transaction (no rollback needed for these):
-//     1. build image locally        (skippable)
-//     2. push to registry           (skippable)
-//     3. pull on ALL hosts
-//
-//   INSIDE one transaction wrapping the rest:
-//     4. run cfg.pre_deploy once on hosts[0] (new image), if set. If cfg.pre_deploy_undo
-//        is set, its compensation is registered FIRST, so it unwinds LAST, after the fleet's.
-//     5. ensure proxy is up on ALL hosts
-//     6. per host, sequentially:
-//     a. capture the OLD proxy target BY VALUE
-//     b. run the NEW container under a UNIQUE name (svc-web-<ver>-<rand>)
-//     c. wait for it to be healthy  (assumed to pass in dry-run)
-//     d. register on_rollback(restore proxy -> OLD target)
-//        register on_rollback(rm -f NEW container)   <-- BEFORE the switch
-//     e. switch proxy traffic to the NEW container
-//     f. the OLD container is LEFT RUNNING (under its canonical name) so a
-//        rollback can flip the proxy straight back to it.
-//
-//   POST-COMMIT (after the transaction returns Ok, OUTSIDE it):
-//     - snapshot <service>.prev = previous <service>.image  (rollback wiring, committed with the release)
-//     - ONE cleanup pass across the fleet: rename new->canonical, remove the old
-//       container, prune.
-//     - persist <service>.version / <service>.image / per-host proxy target.
-//
-// Per-host SSH in the rolling loop is SEQUENTIAL (plain ssh_exec / per-host
-// calls), NOT ssh_exec_all — fan-out swallows per-host failures, which would
-// defeat the atomic unwind.
+// After the transaction succeeds, publish history, config and targets in
+// one state update. Retire old containers and promote each candidate before
+// clearing that host's journal. Pruning and notifications are best effort.
 //
 // Usage:
 //   import "std/deploy" as deploy;
@@ -49,23 +21,15 @@
 
 import "std/docker" as docker;
 import "std/caddy" as proxy;
+import "std/deploy_config" as deploy_config;
+import "std/retention" as retention;
+import "std/migration" as migration;
+import "std/accessories" as accessories;
 import "std/healthcheck" as health;
 import "std/runtime" as rt;
 
 // state_set / state_get / has_state / transaction / on_rollback are GLOBAL
 // builtins (no import).
-
-// Proxy config check — Caddy (lib/caddy.rhai) is the only reverse proxy. `cfg` is forwarded
-// whole to proxy_boot: `cfg.proxy_version` pins the proxy container's image tag; keys it
-// doesn't read are ignored. `cfg.proxy` is accepted only as "caddy": a stale legacy value (from
-// a script or a persisted config replayed by rollback) must fail before anything is mutated.
-private fn check_proxy_cfg(cfg) {
-    if !cfg.contains("proxy") || cfg.proxy == "caddy" { return; }
-    if cfg.proxy == "kamal" {
-        throw "cfg.proxy names a proxy backend that was removed in 0.2; Caddy is the only proxy. If the script sets it, remove cfg.proxy and run setup to boot Caddy. If it comes from the saved .config or .prev_config, redeploy the image you want to roll back to, or call deploy::rollback(hosts, service, #{ proxy: \"caddy\" }) from a script";
-    }
-    throw "unknown cfg.proxy " + cfg.proxy + " — Caddy is the only proxy; remove cfg.proxy";
-}
 
 // ---------------------------------------------------------------------------
 // Full fleet-atomic deploy
@@ -149,12 +113,17 @@ fn deploy(hosts, image, service, cfg) {
               "Pass at least one host.";
     }
 
-    check_proxy_cfg(cfg);
+    deploy_config::validate_hosts(hosts, service);
+    deploy_config::validate_options(cfg, hosts.len(), service);
+    let limit = if cfg.contains("history_limit") { cfg.history_limit } else { 10 };
+    let batch_size = if cfg.contains("batch_size") { cfg.batch_size } else { hosts.len() };
+    let canary = if cfg.contains("canary") { cfg.canary } else { 0 };
 
-    let version = extract_version(image);
+    let version = if cfg.contains("__release_version") { cfg.__release_version } else { retention::extract_version(image) };
 
     let container_port = if cfg.contains("container_port") { cfg.container_port } else { 3000 };
-    let envs = if cfg.contains("envs") { cfg.envs } else { #{} };
+    let prepared = deploy_config::prepare_env(if cfg.contains("envs") { cfg.envs } else { #{} });
+    let envs = prepared.live;
     let volumes = if cfg.contains("volumes") { cfg.volumes } else { #{} };
     let health_path = if cfg.contains("health_path") { cfg.health_path } else { "/up" };
     let health_attempts = if cfg.contains("health_attempts") { cfg.health_attempts } else { 30 };
@@ -199,63 +168,20 @@ fn deploy(hosts, image, service, cfg) {
     // deployed with; a rollback() replay always strips it from its own cfg, so a release made by
     // a rollback never carries one.
     let pre_deploy_undo = if cfg.contains("pre_deploy_undo") { cfg.pre_deploy_undo } else { "" };
-    if pre_deploy_undo != "" && pre_deploy == "" {
-        throw "cfg.pre_deploy_undo is set for '" + service + "' but cfg.pre_deploy is not — there is " +
-              "no pre_deploy step for it to undo. Set cfg.pre_deploy (e.g. \"bin/rails db:migrate\") " +
-              "or remove cfg.pre_deploy_undo.";
-    }
     // pre_deploy_version: the schema-version probe (see Phase 3b). Raw in-container shell like
     // pre_deploy, TRUSTED-INPUT-ONLY. Not part of the saved `.config`, so a rollback replay never
     // runs it as a deploy step; when the release changed the schema version the command is kept
     // in the `<service>.pre_deploy_probe` record (it may hold a revealed secret, like `.config`),
     // and only a flagged rollback (undo_pre_deploy) runs it again.
     let pre_deploy_version = if cfg.contains("pre_deploy_version") { cfg.pre_deploy_version } else { "" };
-    if pre_deploy_version != "" && pre_deploy == "" {
-        throw "cfg.pre_deploy_version is set for '" + service + "' but cfg.pre_deploy is not — there is " +
-              "no pre_deploy step to read the schema version around. Set cfg.pre_deploy or remove " +
-              "cfg.pre_deploy_version.";
-    }
-    if pre_deploy_undo.contains("{before}") && pre_deploy_version == "" {
-        throw "cfg.pre_deploy_undo for '" + service + "' uses {before}, but cfg.pre_deploy_version is not " +
-              "set, so there is no version to put there. Set cfg.pre_deploy_version (e.g. " +
-              "\"bin/rails db:version\") or remove {before}.";
-    }
     let post_deploy_cmd = if cfg.contains("post_deploy_cmd") { cfg.post_deploy_cmd } else { "" };
     let domain = if cfg.contains("domain") { cfg.domain } else { "" };
-    // A comma-separated cfg.platform is a
-    // multi-platform manifest-list build, and `docker_build` publishes it via `buildx build
-    // --push` — there is no `--load`-only variant for more than one platform, so `cfg.skip_push`
-    // cannot actually be honored here: the registry gets written during the build regardless of
-    // what the caller asked for. Silently ignoring an explicit `skip_push: true` would violate
-    // the caller's instruction, so fail fast instead — same fail-fast-on-a-static-cfg-error
-    // pattern as the domain/proxy check just above. Only applies when a build will actually run
-    // this call (`!skip_build`); with `skip_build: true` there's no build to violate skip_push.
-    if !skip_build && skip_push && platform.contains(",") {
-        throw "cfg.skip_push is set, but cfg.platform (" + platform + ") is a comma-separated " +
-            "multi-platform manifest-list build — buildx can only publish a manifest list via " +
-            "`--push` at build time (there's no `--load`-only variant for more than one " +
-            "platform), so the registry write can't be skipped here. Omit cfg.skip_push, or " +
-            "build a single platform instead if you need a local-only, unpushed image.";
-    }
     // `docker_cleanup`'s prune only ever removed DANGLING images —
     // `image_repo`'s own old TAGGED versions accumulated on every host forever, until the disk
     // filled. Strictly opt-in (unset means "unchanged behavior, no tagged-image pruning at all"):
     // an operator must explicitly ask for this, since it's a destructive disk-freeing operation.
     let keep_images = if cfg.contains("keep_images") { cfg.keep_images } else { -1 };
-    if cfg.contains("keep_images") && keep_images < 0 {
-        throw "deploy() called with a negative cfg.keep_images (" + keep_images + ") for '" +
-              service + "' — must be >= 0 (0 keeps only the current and, if any, previous " +
-              "version; omit the key entirely to disable tagged-image pruning).";
-    }
-    // No guard against a SECOND, concurrent deploy of the SAME service —
-    // the existing project-level flock (docs/safety.md) only serializes runs on ONE control
-    // machine; a teammate's laptop or a second CI runner racing this one could both "successfully"
-    // pick the same free host port (a late failure then unwinds an otherwise-healthy fleet) or
-    // interleave the canonical rename dance, corrupting `.target.<host>` state for every deploy
-    // after. Strictly opt-out (`cfg.skip_lock`), not opt-in — the whole point is protection an
-    // operator shouldn't have to remember to ask for — since the lock depends on remote
-    // infrastructure (a writable /tmp, a POSIX shell) this codebase can't unconditionally
-    // guarantee for every exotic host, unlike the pure-Rhai empty-hosts/nesting guards.
+    // Every controller takes host locks in the same order.
     let skip_lock = if cfg.contains("skip_lock") { cfg.skip_lock } else { false };
     let lock_hosts = hosts;
     lock_hosts.sort();
@@ -266,32 +192,8 @@ fn deploy(hosts, image, service, cfg) {
     }
 
     print("==> Deploying " + service + " " + version + " to " + hosts.len() + " host(s)");
-    // The rest of deploy()'s real work runs inside this try so ANY failure — build, push, pull,
-    // pre_deploy, an unwound transaction, whatever — releases the lock before re-raising, instead
-    // of leaving it held after a failed deploy blocks every future one. NOTE: this can't catch a
-    // genuine SIGINT/SIGTERM — this engine's interrupt handling makes that
-    // an `ErrorTerminated` that deliberately bypasses script-level `try`/`catch` (the same reason
-    // `transaction()`'s own unwind relies on a Rust-level mechanism, not Rhai `catch`) — so a
-    // Ctrl-C'd deploy leaves the lock held, same known limitation as the local flock's own
-    // documented `NRG_STATE_LOCK` staleness gap. No automatic TTL by design: a timeout short
-    // enough to matter risks letting two deploys run concurrently anyway on a slow-but-healthy
-    // one, which is worse than an occasional manual `rm -rf` (the error message below names the
-    // exact command).
     try {
-    // An optional, orchestration-file-defined `hook_pre_deploy(service, image,
-    // hosts)` — called FIRST, before any build/push/pull/pre_deploy work, so it can genuinely
-    // BLOCK the deploy by throwing (e.g. "not during the freeze window") with nothing yet done.
-    // Unlike the post-deploy/post-rollback hooks below, this one is NOT wrapped in its own
-    // try/catch — a throw here is a real, intentional abort, and the existing catch just below
-    // already releases the lock before re-raising, exactly like any other early failure in this
-    // function.
-    //
-    // rollback() calls THIS function, and rollback() overwrites `.prev`
-    // BEFORE calling deploy() — so if this were the only place the hook fired, a blocking
-    // hook_pre_deploy would corrupt the rollback chain (`.prev` already clobbered by the time
-    // the hook throws). rollback() now calls call_pre_deploy_hook itself, before that mutation,
-    // and sets `cfg.__skip_pre_deploy_hook` on the replay it passes down so it isn't called a
-    // second time here for the same rollback.
+    // rollback() runs this hook itself, once, before replaying the release.
     let skip_pre_deploy_hook = if cfg.contains("__skip_pre_deploy_hook") { cfg.__skip_pre_deploy_hook } else { false };
     if !skip_pre_deploy_hook {
         call_pre_deploy_hook(service, image, hosts);
@@ -367,6 +269,11 @@ fn deploy(hosts, image, service, cfg) {
     // here: a pull failure aborts before we touch any running container.
     // -------------------------------------------------------------------
     print("\n--- Pull ---");
+    if cfg.contains("pin_digest") && cfg.pin_digest && !image.contains("@") {
+        let pull = docker::docker_pull(hosts[0], image);
+        image = if is_dry_run() { retention::extract_repo(image) + "@sha256:<pending>" }
+                else { pinned_image(image, pull.stdout) };
+    }
     docker::docker_pull_all(hosts, image);
 
     // -------------------------------------------------------------------
@@ -474,7 +381,7 @@ fn deploy(hosts, image, service, cfg) {
             if pre_deploy_version != "" {
                 print("\n--- Schema version before pre_deploy on " + undo_host + " ---");
                 print("    " + pre_deploy_version);
-                ver_before = probe_schema_version(undo_host, image, pre_deploy_version, envs, network);
+                ver_before = migration::probe_schema_version(undo_host, image, pre_deploy_version, envs, network);
                 if !is_dry_run() {
                     eff_undo = pre_deploy_undo;
                     eff_undo.replace("{before}", ver_before);
@@ -504,7 +411,7 @@ fn deploy(hosts, image, service, cfg) {
                 pre_status = "probing-after";
                 print("\n--- Schema version after pre_deploy on " + undo_host + " ---");
                 print("    " + pre_deploy_version);
-                ver_after = probe_schema_version(undo_host, image, pre_deploy_version, envs, network);
+                ver_after = migration::probe_schema_version(undo_host, image, pre_deploy_version, envs, network);
                 pre_status = "ok";
                 if !is_dry_run() {
                     if ver_after == ver_before {
@@ -523,6 +430,8 @@ fn deploy(hosts, image, service, cfg) {
         }
 
         print("\n--- Deploy (fleet-atomic) ---");
+        let batch = [];
+        let size = if canary > 0 { canary } else { batch_size };
         for host in hosts {
             print("\n  [" + host + "]");
             let result = deploy_one_host(host, image, service, #{
@@ -541,18 +450,20 @@ fn deploy(hosts, image, service, cfg) {
                 domain: domain,
             });
             rolled.push(result);
+            batch.push(host);
+            if batch.len() == size || rolled.len() == hosts.len() {
+                batch_gate(batch, cfg, rolled.len() < hosts.len());
+                batch = [];
+                size = batch_size;
+            }
         }
     });
 
     // -------------------------------------------------------------------
-    // POST-COMMIT (transaction returned Ok): the whole fleet switched to the
-    // new containers. Now — and only now — finish the swap and remove the OLD
-    // containers in a single pass across the fleet. Compensations are idempotent
-    // (`rm -f ... || true`) so a partial cleanup never wedges a re-run.
-    // -------------------------------------------------------------------
+    // The switches succeeded. Publish the release before retiring old containers.
     let effective_cfg = #{
         container_port: container_port,
-        envs: envs,
+        envs: prepared.saved,
         volumes: volumes,
         health_path: health_path,
         health_attempts: health_attempts,
@@ -619,6 +530,7 @@ fn deploy(hosts, image, service, cfg) {
     // validation trigger above, so persisting it unconditionally would make EVERY future
     // rollback() replay hit that same "negative cfg.keep_images" throw, permanently breaking
     // rollback for any service that has ever deployed without this key set.
+    if cfg.contains("history_limit") { effective_cfg.history_limit = limit; }
     if cfg.contains("keep_images") {
         effective_cfg.keep_images = keep_images;
     }
@@ -630,14 +542,9 @@ fn deploy(hosts, image, service, cfg) {
     if cfg.contains("publish_all_interfaces") {
         effective_cfg.publish_all_interfaces = publish_all_interfaces;
     }
-    // `effective_cfg.envs` may contain plaintext values from
-    // reveal()'d secrets (needed so rollback() can replay the SAME env vars into a real
-    // redeploy — see rollback()'s "replay = from_json(state_get(service + \".config\"))"
-    // below). This is a deliberate design tradeoff, not an oversight: `.energize/state.json`
-    // is written 0600 (see StateStore::flush), but that only mitigates LOCAL exposure — a
-    // workspace archive, CI artifact upload, or a state backup can still exfiltrate it. See
-    // docs/safety.md, "Deploy state may contain secret plaintext", for the full contract and
-    // what operators must do (never commit/archive/upload `.energize/` unprotected).
+    // Direct secrets become references. Explicitly revealed strings remain
+    // literal values in state, including history and backup copies.
+    if cfg.contains("history_limit") { effective_cfg.history_limit = limit; }
     let release = #{};
     if prev_image != "" && prev_image != image {
         release[service + ".prev"] = prev_image;
@@ -692,51 +599,30 @@ fn deploy(hosts, image, service, cfg) {
         release[service + ".port." + entry.host] = "" + entry.new_port;
         release[service + ".target." + entry.host] = "localhost:" + entry.new_port;
     }
+    let migration_record = if probe_kept { state_get(service + ".pre_deploy_probe") }
+        else if probe_record != () { to_json(probe_record) } else { () };
+    release[service + ".history"] = release_snapshot(service, to_json(#{
+        id: 0, version: version, image: image, deployed_at: release[service + ".deployed_at"],
+        hosts: hosts, runtime: rt::container_cmd(), config: release[service + ".config"], migration: migration_record,
+    }), limit);
     if stale_keys.is_empty() { state_update(release); } else { state_update(release, stale_keys); }
 
     print("\n--- Post-commit cleanup ---");
     let canonical = service + "-web";
     let old_name = service + "-web-old";
-    // Which tags of THIS repo must survive pruning no matter how old they
-    // are — the version just deployed, plus the previous version rollback() might still need
-    // (only if `prev_image` is actually the SAME repo; a caller who changes `image_repo` between
-    // deploys has an unrelated old repo in `.prev`, irrelevant to pruning this one).
-    let image_repo = extract_repo(image);
-    let protect_tags = [version];
-    if prev_image != "" && extract_repo(prev_image) == image_repo {
-        protect_tags.push(extract_version(prev_image));
-    }
+    let image_repo = retention::extract_repo(image);
+
     for entry in rolled {
         let host = entry.host;
         let new_name = entry.new_name;
-        let new_port = entry.new_port;
         // The old canonical container is still running; retire it, promote the new.
-        // `docker_stop`/`docker_remove`/`docker_cleanup` still bake `|| true` into the REMOTE
-        // shell command (by design — idempotent, so a partial retry never wedges on a step
-        // that's already done). That masks a docker-level failure, but NOT an ssh-level one: if
-        // the SSH command itself never reaches the host (connection dropped, auth failure), the
-        // remote shell — and its `|| true` — never runs at all, and the returned ExecResult's
-        // `ok` is false. `docker_rename` (the two calls below) is different: it does not rely on a
-        // blanket `|| true`. It classifies the docker-level result itself, downgrading only the
-        // idempotent "already renamed away" case to success and surfacing everything else (a
-        // real name conflict, permission denied, ...) as a genuine failure. Silently discarding
-        // an SSH-level failure here would leave the OLD container still running under
-        // `--restart unless-stopped` (untouched) and the NEW container never promoted to its
-        // canonical name, while `.port`/`.target` state was persisted right below as if the
-        // swap had completed — a permanent mismatch between recorded state and host reality
-        // that compounds on every subsequent deploy's rename dance. Both cases are handled by
-        // the SAME `!r.ok` check below.
-
         let r1 = docker::docker_rename(host, canonical, old_name);
         if !r1.ok { print("[warn] active route saved; rename requires reconciliation: " + r1.stderr); continue; }
         let r2 = docker::docker_promote(host, new_name, canonical);
         if !r2.ok { print("[warn] active route saved; promotion requires reconciliation: " + r2.stderr); continue; }
         let r3 = docker::docker_stop(host, old_name);
         let r4 = docker::docker_remove(host, old_name);
-
         let failed = [];
-        if !r1.ok { failed.push("rename " + canonical + " -> " + old_name + ": " + r1.stderr); }
-        if !r2.ok { failed.push("rename " + new_name + " -> " + canonical + ": " + r2.stderr); }
         if !r3.ok { failed.push("stop " + old_name + ": " + r3.stderr); }
         if !r4.ok { failed.push("remove " + old_name + ": " + r4.stderr); }
 
@@ -753,12 +639,10 @@ fn deploy(hosts, image, service, cfg) {
             continue;
         }
         state_del(service + ".transition." + host);
-        // Opt-in tagged-image retention, deliberately NOT part of the
-        // `failed` gate above — a pruning failure (or the feature being off entirely) has no
-        // bearing on whether the swap itself completed, so it must never block persisting the
-        // new port/target below. Best-effort: reported as its own separate [warn] if the listing
-        // step failed, never thrown.
+        // Preserve the host's predecessor even after a same-image redeploy.
         if keep_images >= 0 {
+            let previous = release_previous(service, host);
+            let protect_tags = retention::protected_tags(image, version, previous);
             let pr = docker::docker_prune_old_images(host, image_repo, keep_images, protect_tags);
             if !pr.ok {
                 print(
@@ -770,9 +654,6 @@ fn deploy(hosts, image, service, cfg) {
                 print("  pruned old tagged image(s) on " + host + ": " + join(pr.removed, ", "));
             }
         }
-        // Persist the new port + proxy target NOW (post-commit) — never inside the
-        // transaction, so a mid-fleet failure can't leave a stale port behind.
-
     }
 
     // Post-deploy hook (best-effort, after the fleet is committed).
@@ -781,13 +662,6 @@ fn deploy(hosts, image, service, cfg) {
     }
 
     // -------------------------------------------------------------------
-    // Phase 7: Persist deploy state, INCLUDING the full effective config, so
-    // rollback() can replay it verbatim instead of reverting envs/port/health/
-    // proxy to defaults (issue #6). build/push are forced off on replay. The
-    // config is JSON in state; on a LIVE run this is a 0600 file (see state.rs),
-    // and the dry-run plan redacts any registered secret in the blob.
-    // -------------------------------------------------------------------
-
     print("\n==> Deploy complete: " + service + " " + version);
     } catch (err) {
         if !skip_lock { for lock_host in lock_hosts { release_deploy_lock(lock_host, lock_dir, service); } }
@@ -873,10 +747,6 @@ fn run_post_deploy_hook(hosts, cmd) {
 // that defined nothing), silently invoking the wrong function.
 // Session-store key of the "this host was NOT cleanly restored during an unwind" flag (see
 // deploy_one_host and the pre_deploy_undo compensation in deploy()).
-private fn unrestored_flag(service, host) {
-    "nrg.deploy.unrestored." + service + "." + host
-}
-
 private fn call_pre_deploy_hook(service, image, hosts) {
     if is_def_fn("hook_pre_deploy", 3) {
         Fn("hook_pre_deploy").call(service, image, hosts);
@@ -910,265 +780,13 @@ private fn call_post_rollback_hook(service, image, hosts) {
 }
 
 // ---------------------------------------------------------------------------
-// Single-host roll (called from inside the fleet transaction)
-// ---------------------------------------------------------------------------
-
-// deploy_one_host(host, image, service, cfg) -> String
-//
-// Rolls ONE host forward: starts the NEW container, waits for health, registers
-// the rollback compensations, then switches the proxy. The OLD container is
-// LEFT RUNNING under its canonical name — the post-commit pass retires it once
-// the whole fleet is up.
-//
-//   cfg: #{ version, container_port, envs, volumes, health_path,
-//           health_attempts, health_interval, health_consecutive, health_timeout,
-//           network, pre_deploy_cmd }
-//
-// Returns the unique NEW container name (so the caller can finish the swap).
-// Throws on any per-host failure (which unwinds the enclosing transaction).
-//
-// INTERNAL — only ever called from deploy()'s own transaction(), never directly. It relies on
-// deploy()'s nesting guard having already run and on deploy()'s post-commit pass to retire
-// the old container; calling it standalone bypasses both.
-private fn deploy_one_host(host, image, service, cfg) {
-    let version = if cfg.contains("version") && cfg.version != "" { cfg.version } else { extract_version(image) };
-    let container_port = if cfg.contains("container_port") { cfg.container_port } else { 3000 };
-    let envs = if cfg.contains("envs") { cfg.envs } else { #{} };
-    let volumes = if cfg.contains("volumes") { cfg.volumes } else { #{} };
-    let health_path = if cfg.contains("health_path") { cfg.health_path } else { "/up" };
-    let health_attempts = if cfg.contains("health_attempts") { cfg.health_attempts } else { 30 };
-    let health_interval = if cfg.contains("health_interval") { cfg.health_interval } else { 2 };
-    let health_consecutive = if cfg.contains("health_consecutive") { cfg.health_consecutive } else { 1 };
-    let health_timeout = if cfg.contains("health_timeout") { cfg.health_timeout } else { 30 };
-    let network = if cfg.contains("network") { cfg.network } else { "" };
-    let publish_all_interfaces = if cfg.contains("publish_all_interfaces") { cfg.publish_all_interfaces } else { false };
-    let pre_deploy_cmd = if cfg.contains("pre_deploy_cmd") { cfg.pre_deploy_cmd } else { "" };
-    let domain = if cfg.contains("domain") { cfg.domain } else { "" };
-
-    // Pre-deploy hook (sequential ssh_exec, not fan-out). TRUSTED-INPUT-ONLY raw shell
-    // Run verbatim via ssh_exec, with NO sh_quote()/escaping applied.
-    if pre_deploy_cmd != "" {
-        print("    pre-deploy: " + pre_deploy_cmd);
-        let pr = ssh_exec(host, pre_deploy_cmd);
-        if !pr.ok {
-            throw "Pre-deploy command failed on " + host + ":\n" + pr.stderr;
-        }
-    }
-
-    // (a) Capture the OLD proxy target BY VALUE, BEFORE switching. The old
-    //     container keeps running on its previous host port, so restoring the
-    //     proxy to this value rolls traffic straight back.
-    let old_target = if has_state(service + ".target." + host) {
-        state_get(service + ".target." + host)
-    } else if has_state(service + ".port." + host) {
-        "localhost:" + state_get(service + ".port." + host)
-    } else if docker::docker_container_running(host, service + "-web") {
-        // No `.target.<host>`/`.port.<host>` state exists (fresh CI
-        // runner, unshared state, or a state.json reset), but a canonical OLD container is
-        // ACTUALLY running here — this is NOT a fresh deploy, we've just lost track of where it's
-        // listening. `pick_port` hands out an essentially arbitrary free host port, so
-        // guessing "localhost:<container_port>" (the IN-CONTAINER port) is almost certainly
-        // wrong. A wrong guess isn't merely cosmetic: if THIS host's roll then fails and the fleet
-        // unwinds, the "restore proxy" compensation would "succeed" pointing traffic at a target
-        // nothing listens on, while the OTHER registered compensation still tears down the new
-        // container — an outage the rollback itself caused, on a host that was serving traffic
-        // just fine before this deploy attempt. Fail loudly instead of silently guessing.
-        throw "Cannot determine " + service + "'s previous proxy target on " + host + ": a " +
-              "container named '" + service + "-web' is already running there, but no " +
-              "'" + service + ".target." + host + "' or '" + service + ".port." + host + "' state " +
-              "is recorded (fresh runner? state.json reset or not shared with this host?) — " +
-              "guessing would risk pointing a rollback's restored proxy target at nothing while " +
-              "still removing the new container. Record the real host " +
-              "port before retrying: state_set(\"" + service + ".port." + host + "\", <port>).";
-    } else {
-        // No recorded state AND no old container running here — genuinely nothing to roll back
-        // to on this host (first deploy, or a newly added fleet member), so a guessed target
-        // can't make anything worse than it already was.
-        "localhost:" + container_port
-    };
-
-    // Pick a free host port for the NEW container (a real `nc -z` scan when live; the placeholder
-    // `<auto>` under dry-run, where nothing is bound). The picked port is free, so it
-    // also makes a collision-proof UNIQUE container name (works on macOS/BSD where
-    // `date +%s%N` doesn't) that coexists with the still-running old container.
-    let new_host_port = if is_dry_run() { "<auto>" } else { pick_port(host, container_port) };
-    let new_name = service + "-web-" + version + "-" + new_host_port;
-
-    // Build ONE proxy config map and use it IDENTICALLY for the forward switch AND the restore
-    // compensation (issue #7/#23). Previously the restore omitted health_path, so the proxy
-    // health-gated the restore against the default `/up`; for an app whose real health
-    // path isn't `/up` the restore failed its gate, the compensation threw, and the unwind went
-    // on to `rm -f` the new container — blackholing traffic. Same map both ways = no divergence.
-    let proxy_cfg = #{ health_path: health_path, domain: domain };
-
-    // Captured-by-value handles for the compensations.
-    let svc = service;
-    let h = host;
-    let ot = old_target;
-    let nn = new_name;
-    let pcfg = proxy_cfg;
-    // NOT captured-by-value: these two are deliberately SHARED between the on_rollback closures
-    // below (Rhai auto-promotes a variable referenced by more than one closure in the same scope
-    // to a shared cell, so a write in one is visible from the other) — see the rm-new compensation
-    // for why. Two flags, not one: `proxy_switched` becomes true only once
-    // the FORWARD switch (e) actually happens; `proxy_restored` becomes true only once the
-    // restore compensation (d) succeeds. Removing the new container is unsafe ONLY when the proxy
-    // was switched to it AND the restore back failed — if the proxy was never switched (e.g. the
-    // health check below throws first), the old container is still serving and removing the new,
-    // never-healthy one is exactly the correct cleanup, not a blackhole risk.
-    let proxy_switched = false;
-    let proxy_restored = false;
-
-    // (b) Start the NEW container under its unique name.
-    print("    starting " + new_name + " on port " + new_host_port);
-    let pmap = #{};
-    // Publish on LOOPBACK ONLY (127.0.0.1) by default. A bare "<port>" key renders as
-    // `-p '<port>:<cport>'` (lib/docker.rhai), which makes Docker bind 0.0.0.0 — every deployed
-    // app then answers plaintext HTTP at a predictable port (the scan window starts at
-    // container_port + 10000) to anyone who can reach the host, bypassing the proxy that is the
-    // actual enforcement point for TLS, `cfg.domain` host matching and `proxy_maintenance`'s 503.
-    // A host firewall does NOT close that path either: Docker's published-port DNAT is evaluated
-    // before the INPUT chain a ufw/firewalld rule lives in.
-    //
-    // Nothing in a deploy needs this port from OFF the host: Caddy runs with
-    // `--network host` (lib/caddy.rhai) and dial the "localhost:<port>" target set
-    // below, the health gate curls `http://localhost:<port>` FROM the host over SSH
-    // (wait_healthy_on_host), and `pick_port`'s free-port scan is an on-host
-    // `nc -z localhost <port>`.
-    //
-    // Deliberately done HERE and not in `docker_run`'s `-p` builder (which already passes an
-    // IP-prefixed key straight through, so it needs no change): `accessory_run` shares that
-    // builder, and an accessory database published on its own host is legitimately reached across
-    // the fleet — accessory publishes stay exactly as the caller wrote them.
-    let publish_key = if publish_all_interfaces {
-        new_host_port.to_string()
-    } else {
-        "127.0.0.1:" + new_host_port
-    };
-    pmap[publish_key] = container_port.to_string();
-    if has_state(service + ".transition." + host) {
-        throw "Unreconciled deployment transition for " + service + " on " + host + "; verify remote routing and containers before clearing this journal.";
-    }
-    // Fail-safe "was this host cleanly put back?" signal for deploy()'s pre_deploy_undo guard:
-    // an ephemeral session flag (per deploy, reset by deploy() before the transaction). This
-    // compensation marks the host NOT restored the moment it starts and clears the mark only
-    // after the new container was really removed, so every other way out of it (the early return
-    // below, a failed `rm -f`, an error) leaves it set.
-    let unrestored_key = unrestored_flag(service, host);
-    on_rollback(|| {
-        session_set(unrestored_key, "1");
-        if proxy_switched && !proxy_restored {
-            print("  [rollback] proxy restore did not succeed on " + h + " — leaving " + nn
-                + " running instead of removing it (removing it could blackhole traffic); "
-                + "clean up manually once the proxy is confirmed pointed at a healthy container");
-            return;
-        }
-        // Idempotent rm -f never errors if the container is already gone.
-        let removed = docker::docker_remove(h, nn);
-        if removed.ok {
-            state_del(svc + ".transition." + h);
-            session_set(unrestored_key, "0");
-        }
-    });
-    state_set(service + ".transition." + host, to_json(#{old_target: old_target, new_name: new_name, new_port: new_host_port, image: image}));
-    let r = docker::docker_run(host, image, new_name, #{
-        ports: pmap,
-        envs: envs,
-        volumes: volumes,
-        network: network,
-    });
-    if !r.ok {
-        throw "Failed to start " + new_name + " on " + host + ":\n" + r.stderr;
-    }
-
-    // Register the rm-new compensation IMMEDIATELY after the container starts —
-    // BEFORE the health wait — so a health-check failure (the most common failure
-    // mode) still tears the new container down on unwind (register-inverse-before-
-    // effect, spec §7.1). It runs LAST in the LIFO unwind (after restore-proxy).
-    //
-    // GUARDED on `proxy_switched` / `proxy_restored`: the
-    // engine's unwind is best-effort and error-isolated — if the restore-proxy
-    // compensation below THROWS (an SSH blip, the proxy's health gate rejecting a
-    // degraded old container, a bogus `old_target`), the unwind still
-    // continues to this one regardless. Removing the new container in that case
-    // would blackhole traffic ONLY IF the proxy had actually been switched to it
-    // (e) — if the health check below throws first (the most common failure mode),
-    // the proxy was never switched away from the still-running old container, so
-    // removing this never-healthy new container is safe (and correct — matches the
-    // original guarantee). Only skip the removal when the proxy was
-    // switched AND the restore-back genuinely failed.
-
-
-    // (c) Wait until the NEW container answers HTTP health on its new port, BEFORE
-    //     switching traffic. (HTTP only — matching the legacy deploy; we do NOT
-    //     require a Docker HEALTHCHECK, which many images don't define.)
-    //
-    // This used to build "http://" + host + ":" + new_host_port +
-    // health_path and GET it from the CONTROL machine — but `host` is the raw SSH host string
-    // (e.g. "deploy@web1" per docs/deploy.md), and userinfo isn't valid in an HTTP authority; even
-    // a plain hostname is commonly firewalled to just 22/tcp from the control network, with the
-    // app's ephemeral host port never exposed to anything but the host itself. Either way, a
-    // perfectly healthy container failed this check and unwound an otherwise-successful fleet.
-    // wait_healthy_on_host runs the SAME check from ON the host, over the ssh connection every
-    // other operation here already uses — only SSH connectivity is required.
-    print("    waiting for health...");
-    health::wait_healthy_on_host(host, new_host_port, #{
-        path: health_path,
-        attempts: health_attempts,
-        interval: health_interval,
-        consecutive: health_consecutive,
-        timeout: health_timeout,
-    });
-
-    // (d) Register the restore-proxy compensation BEFORE switching. It runs FIRST
-    //     in the LIFO unwind, so on rollback traffic flows back to the still-running
-    //     old container BEFORE the new one is removed (no blackhole window). Sets
-    //     `proxy_restored` only once `proxy_deploy` returns WITHOUT throwing, so the
-    //     rm-new compensation above can tell whether removing the new container is
-    //     actually safe.
-    on_rollback(|| {
-        proxy::proxy_deploy(h, svc, ot, pcfg);
-        proxy_restored = true;
-    });
-
-    // (e) Switch proxy traffic to the NEW container.
-    let new_target = "localhost:" + new_host_port;
-    print("    switching traffic -> " + new_target);
-    proxy_switched = true; // Dispatch may commit even if its acknowledgment is lost.
-    proxy::proxy_deploy(host, service, new_target, proxy_cfg);
-
-    // (f) The OLD container is LEFT RUNNING under `canonical` (svc-web) so the
-    //     restore-proxy compensation can route straight back to it. The post-commit
-    //     pass retires it. We intentionally do NOT touch `canonical` here, and we do
-    //     NOT persist the new port here (that happens post-commit, so a mid-fleet
-    //     failure can't leave a stale port that corrupts the next deploy's old_target).
-    #{ host: host, new_name: new_name, new_port: new_host_port }
-}
-
-// ---------------------------------------------------------------------------
 // Rollback
 // ---------------------------------------------------------------------------
 
-// rollback(hosts, service, cfg) — roll the fleet back to a previous image.
-//   cfg: #{ image: "" }   (empty -> use the snapshotted <service>.prev)
-// Re-runs deploy() with the rollback image AND the FULL persisted deploy config
-// (envs/port/health_path/volumes/network/proxy/domain), so the rolled-back
-// container boots exactly like the deploy it's reverting to — not with defaults
-// (issue #6). Any keys passed in `cfg` override the persisted config. build/push
-// are always skipped (the image already exists). If no config was persisted (an
-// older deploy), we fall back to defaults and warn. Takes the SAME cross-machine
-// deploy lock as deploy() itself, but for the WHOLE rollback (the `.prev`
-// snapshot AND the nested deploy() call) — not just deploy()'s own inner portion
-// — so a rollback refused by lock contention never clobbers its own rollback
-// target first. `cfg.skip_lock: true` opts out, same as deploy().
+// Replay the selected snapshot with caller overrides. Hold the fleet locks
+// through the nested deploy and any requested migration undo. The same
+// state_update as a forward deploy advances history only after success.
 fn rollback(hosts, service, cfg) {
-    // Same nesting guard as deploy() (which this function calls internally), checked HERE TOO and
-    // first: rollback() mutates `<service>.prev` (below, before calling deploy()) as a real,
-    // persisted side effect. If rollback() only relied on deploy()'s own guard, a nested call
-    // would advance `.prev` to the CURRENT image before deploy() throws — so a caller who reads
-    // the error and retries rollback() at the top level would then roll back to the current
-    // image instead of the one they intended. Checking here first keeps the refusal side-effect
-    // free.
     if in_transaction() {
         throw "rollback() cannot be called from inside an active transaction() — nesting it " +
               "would let an unrelated later failure resurrect this rollback's already-committed " +
@@ -1177,25 +795,11 @@ fn rollback(hosts, service, cfg) {
               "instead.";
     }
 
-    // Same empty-hosts guard as deploy() (which this function calls internally), and checked here first
-    // for the SAME reason as the nesting guard above: rollback() mutates `<service>.prev` (below,
-    // before calling deploy()) as a real, persisted side effect. If rollback() only relied on
-    // deploy()'s own guard, an empty-hosts call would still advance `.prev` before deploy()
-    // throws — a caller who reads the error and retries with real hosts would then roll back
-    // from the wrong starting point.
     if hosts.is_empty() {
         throw "rollback() called with an empty hosts array for '" + service + "' — nothing " +
               "would actually be rolled back. Pass at least one host.";
     }
 
-    // Same reasoning as the nesting/empty-hosts guards above, for the SAME `.prev`-mutation-before-throw
-    // hazard: a caller-supplied `cfg.keep_images`
-    // override reaches deploy()'s own validation (via the `cfg.keys()` merge below), but only
-    // AFTER `.prev` has already been overwritten with the CURRENT (possibly broken) image. A
-    // caller who passed an invalid negative override, hit the throw, fixed it, and retried
-    // `rollback(hosts, service)` with no override would then "roll back" to the image they were
-    // trying to escape — the real target lost. Checked here first, mirroring deploy()'s own
-    // validation exactly, so the refusal stays side-effect free.
     if cfg.contains("keep_images") && cfg.keep_images < 0 {
         throw "rollback() called with a negative cfg.keep_images (" + cfg.keep_images + ") for '" +
               service + "' — must be >= 0 (0 keeps only the current and, if any, previous " +
@@ -1215,10 +819,15 @@ fn rollback(hosts, service, cfg) {
     let undo_probe_cmd = "";
     let undo_after = "";
 
+    deploy_config::validate_hosts(hosts, service);
     let image = if cfg.contains("image") { cfg.image } else { "" };
+    let selected = #{};
     if image == "" {
-        if has_state(service + ".prev") {
-            image = state_get(service + ".prev");
+        selected = release_target(service, hosts, if cfg.contains("to") { cfg.to } else { "" });
+    }
+    if image == "" {
+        if selected.contains("image") || (!has_state(service + ".history") && has_state(service + ".prev")) {
+            image = if selected.contains("image") { selected.image } else { state_get(service + ".prev") };
             // A snapshotted ".prev" that's itself a MUTABLE tag can't be
             // safely rolled back to — the registry may have already moved that tag on to the very
             // broken build we're trying to escape, so "rolling back" to it would silently redeploy
@@ -1227,7 +836,7 @@ fn rollback(hosts, service, cfg) {
             // here — only the automatic, caller-invisible ".prev" snapshot is refused.
             // Case-insensitive: Docker's tag charset allows uppercase, so "LATEST"/"Latest" are
             // syntactically distinct, valid tags carrying the exact same mutable-pointer risk.
-            if extract_version(image).to_lower() == "latest" {
+            if retention::extract_version(image).to_lower() == "latest" {
                 throw "Refusing to roll back " + service + " to \"" + image + "\": \":latest\" is a " +
                       "mutable tag, so the registry may already have been overwritten by the very " +
                       "broken build you're trying to escape — a \"rollback\" to it could silently " +
@@ -1238,7 +847,7 @@ fn rollback(hosts, service, cfg) {
             }
         } else {
             let hint = "";
-            if has_state(service + ".image") && extract_version(state_get(service + ".image")).to_lower() == "latest" {
+            if has_state(service + ".image") && retention::extract_version(state_get(service + ".image")).to_lower() == "latest" {
                 hint = " (this service is on a mutable \":latest\" tag, so repeat deploys under the " +
                        "same tag never record a distinct rollback snapshot)";
             }
@@ -1263,7 +872,9 @@ fn rollback(hosts, service, cfg) {
         let current_image = if has_state(service + ".image") { state_get(service + ".image") } else { "" };
         // (a) Only for the real step back: the target must be the saved previous release and not
         // the current one. Undoing release N's migration under any other code is unsafe.
-        if !has_state(service + ".prev") || image != state_get(service + ".prev") || image == current_image {
+        let different_config = selected.contains("config") && has_state(service + ".prev_config") &&
+                               selected.config != state_get(service + ".prev_config");
+        if !has_state(service + ".prev") || image != state_get(service + ".prev") || image == current_image || different_config {
             throw "undo_pre_deploy can only be used when rolling back to the saved previous release of '" + service +
                   "' (not to another image, and not to the image already running) — undoing the current release's " +
                   "migration under other code is unsafe. Nothing was changed. Drop undo_pre_deploy / --undo-pre-deploy, " +
@@ -1275,7 +886,7 @@ fn rollback(hosts, service, cfg) {
         if saved.contains("pre_deploy_undo") && saved.pre_deploy_undo != "" {
             undo_cmd = saved.pre_deploy_undo;
             undo_image = current_image;
-            undo_envs = if saved.contains("envs") { saved.envs } else { #{} };
+            undo_envs = if saved.contains("envs") { deploy_config::prepare_env(saved.envs).live } else { #{} };
             undo_network = if saved.contains("network") { saved.network } else { "" };
             if has_state(service + ".pre_deploy_probe") {
                 let rec = from_json(state_get(service + ".pre_deploy_probe"));
@@ -1310,7 +921,9 @@ fn rollback(hosts, service, cfg) {
 
     // Start from the persisted effective config so the rollback replays the real deploy shape.
     let replay = #{};
-    if has_state(service + ".config") {
+    if selected.contains("config") {
+        replay = from_json(selected.config);
+    } else if has_state(service + ".config") {
         let config_key = if has_state(service + ".prev") && image == state_get(service + ".prev") && has_state(service + ".prev_config") { ".prev_config" } else { ".config" };
         replay = from_json(state_get(service + config_key));
     } else {
@@ -1340,27 +953,14 @@ fn rollback(hosts, service, cfg) {
     replay.remove("pre_deploy_undo");
     replay.remove("pre_deploy_version");
     replay.remove("undo_pre_deploy");
+    replay.remove("image");
+    replay.remove("to");
+    if selected.contains("version") { replay.__release_version = selected.version; }
+    deploy_config::validate_options(replay, hosts.len(), service);
+    if replay.contains("envs") { deploy_config::prepare_env(replay.envs); }
 
-    // Same `.prev`-mutation-before-throw hazard as the guards above: a persisted config from an
-    // older release may carry the removed proxy backend, which deploy() below would refuse only after `.prev`
-    // was overwritten.
-    check_proxy_cfg(replay);
-
-    // `hook_pre_deploy` fires from the
-    // nested `deploy()` call below (it's `deploy()`'s own first statement), but `deploy()`'s
-    // try/catch can't help HERE — this function overwrites `.prev` further down, BEFORE calling
-    // deploy(), so a hook that BLOCKS the deploy corrupts the rollback chain: `.prev` is already
-    // clobbered with the current (broken) image by the time the hook throws, so a caller who
-    // retries `rollback(hosts, service)` after the block clears would silently "roll back" to the
-    // very image they were trying to escape, reporting success. Same class of hazard as the
-    // nesting/empty-hosts/keep_images/proxy-config guards above — call the hook HERE, before ANY mutation, so a
-    // block stays side-effect free. `replay.__skip_pre_deploy_hook` (set below, alongside
-    // `replay.skip_lock`) suppresses the nested deploy()'s own call so the hook doesn't fire
-    // twice per rollback.
-    //
-    // With undo_pre_deploy and a saved schema-version probe, the probe check below is also a
-    // refusal and must come BEFORE the hook (a refused rollback must not have fired it), yet it
-    // needs the lock; so in that case the lock is taken first and released on any refusal.
+    // A schema refusal must precede the hook. Take the locks early when
+    // the undo depends on a live schema check.
     let skip_lock = if cfg.contains("skip_lock") { cfg.skip_lock } else { false };
     let lock_hosts = hosts;
     lock_hosts.sort();
@@ -1373,7 +973,7 @@ fn rollback(hosts, service, cfg) {
         }
         locked_early = true;
         try {
-            check_schema_version_for_undo(service, hosts[0], undo_image, undo_probe_cmd, undo_after, undo_envs, undo_network);
+            migration::check_schema_version_for_undo(service, hosts[0], undo_image, undo_probe_cmd, undo_after, undo_envs, undo_network);
         } catch (perr) {
             if !skip_lock { for lock_host in lock_hosts { release_deploy_lock(lock_host, lock_dir, service); } }
             throw perr;
@@ -1390,30 +990,13 @@ fn rollback(hosts, service, cfg) {
         call_pre_deploy_hook(service, image, hosts);
     }
 
-    // rollback() must take the SAME cross-machine lock deploy() takes HERE — before the `.prev`
-    // mutation below — not just rely on deploy()'s own acquire, which only runs AFTER `.prev` has
-    // already been overwritten. Without this, a rollback refused by lock contention (another
-    // deploy/rollback of this service already in progress) still destroys the very rollback
-    // target it was trying to preserve. Mirrors the nesting/empty-hosts/keep_images/proxy-config guards above:
-    // checked (here, acquired) before any mutation, so a refusal stays side-effect free.
     if !locked_early && !skip_lock {
         for lock_host in lock_hosts { acquire_deploy_lock(lock_host, lock_dir, service); }
     }
 
-    // The `.prev` mutation below is itself fallible
-    // (`state_set` returns a Result the builtin throws on — e.g. a disk-full/I/O failure
-    // persisting state), so it must run INSIDE the same try/catch as the nested deploy() call,
-    // not before it — otherwise a failure here would leak the lock with no release, the exact
-    // "any failure after acquire releases the lock" property this fix exists to guarantee.
     try {
-        // rollback() now holds the lock itself (above) for its whole duration (the `.prev`
-        // mutation AND the nested deploy() call) — `replay.skip_lock` is forced `true` so the
-        // nested deploy() doesn't try to re-acquire a lock rollback() already holds, which would
-        // otherwise throw "already locked" against itself every time.
+        // The outer rollback already took the locks and ran the hook.
         replay.skip_lock = true;
-        // rollback() already called call_pre_deploy_hook itself, above, before the `.prev`
-        // mutation — suppress the nested deploy()'s own call so the hook
-        // doesn't fire a second time for the same rollback.
         replay.__skip_pre_deploy_hook = true;
         deploy(hosts, image, service, replay);
     } catch (err) {
@@ -1426,7 +1009,7 @@ fn rollback(hosts, service, cfg) {
     // final state. Its failure never re-deploys the newer release.
     let undo_error = "";
     if undo_requested {
-        undo_error = run_saved_undo(hosts[0], undo_image, undo_cmd, undo_envs, undo_network);
+        undo_error = migration::run_saved_undo(hosts[0], undo_image, undo_cmd, undo_envs, undo_network);
         if undo_error == "" {
             // Remember that this release's migration is no longer applied (see the check above).
             let marked = undone_images;
@@ -1449,314 +1032,21 @@ fn rollback(hosts, service, cfg) {
     }
 }
 
-// check_schema_version_for_undo — rollback's pre-flight for a release that saved a schema-version
-// probe: the database must still be at the version that release left it at. THROWS (a refusal,
-// nothing changed) if it moved or cannot be read. Runs one throwaway container on `host`.
-private fn check_schema_version_for_undo(service, host, undo_image, probe_cmd, expected, undo_envs, undo_network) {
-    print("\n--- Schema version check before rolling back ---");
-    print("    expecting version " + expected + " (left by " + extract_version(undo_image) + ")");
-    let now = "";
-    try {
-        now = probe_schema_version(host, undo_image, probe_cmd, undo_envs, undo_network);
-    } catch (perr) {
-        throw "Refusing to undo the migration of " + service + ": the current schema version could not be " +
-              "read (" + perr + "). Nothing was changed. Run the rollback without undo_pre_deploy to " +
-              "roll back the containers only.";
-    }
-    if !is_dry_run() && now != expected {
-        throw "Refusing to undo the migration of " + service + ": the database is at version " + now +
-              ", but " + extract_version(undo_image) + " left it at " + expected + ", so the database " +
-              "has moved since that release was deployed and its saved undo may not fit. Nothing was " +
-              "changed. Run the rollback without undo_pre_deploy to roll back the containers only.";
-    }
-}
-
-// probe_schema_version — run the schema-version command once on `host` in a throwaway container
-// of `image` and return the version token ("" in a dry run). THROWS if the command fails or its
-// output has no usable token. The token ends up inside a shell command (`{before}`), so the
-// character check in parse_version_token is a security boundary.
-private fn probe_schema_version(host, image, cmd, envs, network) {
-    let r = docker::docker_run_once(host, image, cmd, #{ envs: envs, network: network });
-    if !r.ok {
-        throw "The schema-version command failed on " + host + ":\n" + r.stderr;
-    }
-    if is_dry_run() { return ""; }
-    parse_version_token(r.stdout, host)
-}
-
-// parse_version_token — the last whitespace-separated word of the last non-empty line, which must
-// match ^[A-Za-z0-9._:+-]{1,128}$.
-private fn parse_version_token(out, host) {
-    let last = "";
-    for line in out.split("\n") {
-        let t = line;
-        t.trim();
-        if t != "" { last = t; }
-    }
-    if last == "" {
-        throw "The schema-version command printed nothing on " + host + ".";
-    }
-    let words = last.split();
-    let tok = words[words.len() - 1];
-    let allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._:+-";
-    let alnum = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-    let digits = "0123456789";
-    let good = tok.len() >= 1 && tok.len() <= 128;
-    let has_digit = false;
-    if good {
-        let first = true;
-        for c in tok.chars() {
-            if !allowed.contains(c) { good = false; }
-            if first && !alnum.contains(c) { good = false; }
-            if digits.contains(c) { has_digit = true; }
-            first = false;
-        }
-    }
-    // Must start with a letter or digit (so it can never be read as an option like -rf) and
-    // contain a digit (rejects noise words such as `done` or `deprecated`).
-    if !has_digit { good = false; }
-    if !good {
-        // Never echo the raw output: control bytes would reach the terminal.
-        let shown = "";
-        let n = 0;
-        for c in tok.chars() {
-            if n >= 40 { shown += "..."; break; }
-            let code = c.to_int();
-            shown += if code >= 32 && code < 127 { c.to_string() } else { "?" };
-            n += 1;
-        }
-        throw "The schema-version command on " + host + " did not end in a usable version (last word: " +
-              tok.len() + " characters, shown as `" + shown + "`). The version is the last word of the last " +
-              "output line; it must start with a letter or digit, contain a digit, and only use letters, " +
-              "digits and . _ : + - (1 to 128 characters).";
-    }
-    tok
-}
-
-// run_saved_undo — rollback()'s opt-in undo. ONE throwaway container from the rolled-back
-// release's image on `host`, with that release's saved envs/network, via the same
-// docker_run_once pre_deploy uses. Never throws: returns "" on success, otherwise a short error
-// (and has already printed the details).
-private fn run_saved_undo(host, undo_image, undo_cmd, undo_envs, undo_network) {
-    // The command is deliberately NOT printed here: the saved config can hold a revealed secret,
-    // and the redaction list is built from it. A label stands in for it.
-    let label = "the pre_deploy_undo saved with " + extract_version(undo_image);
-    print("\n--- Undo pre-deploy of " + extract_version(undo_image) + " (" + undo_image + ") on " + host + " ---");
-    print("    running " + label);
-    print("    If this step is interrupted, the migration may be half-undone: check the database by hand.");
-    let ok = false;
-    let err = "";
-    try {
-        let r = docker::docker_run_once(host, undo_image, undo_cmd, #{ envs: undo_envs, network: undo_network });
-        ok = r.ok;
-        err = r.stderr;
-    } catch (e) {
-        err = "" + e;
-    }
-    if ok { return ""; }
-    print("  [ERROR] " + label + " FAILED on " + host + ":");
-    print("    " + err);
-    print("    The database may STILL HAVE THE NEW SCHEMA. Check it and undo the migration by hand.");
-    label + " failed on " + host + ": " + err + " The database may still have the new schema; undo it by hand."
-}
-
-// rollback(hosts, service) — 2-arg overload (use the snapshotted prev image).
 fn rollback(hosts, service) {
     rollback(hosts, service, #{})
 }
 
-// ---------------------------------------------------------------------------
-// Accessories (databases, redis, etc. — long-lived, NOT part of the roll)
-// ---------------------------------------------------------------------------
-
-// accessory_run(host, name, image, cfg) — start a long-lived accessory container
-// if it isn't already running.
-//   cfg: #{ ports: #{}, envs: #{}, volumes: #{}, network: "", cmd: "" }
-fn accessory_run(host, name, image, cfg) {
-    if docker::docker_container_running(host, name) {
-        print("  accessory " + name + " already running on " + host);
-        return;
-    }
-    start_accessory(host, name, image, cfg);
-}
-
-// start_accessory — remove any same-named container, start the accessory, and verify it did not
-// exit immediately. accessory_run calls it after its running check; a dry-run
-// accessory_upgrade calls it directly.
-private fn start_accessory(host, name, image, cfg) {
-    // A STOPPED-but-present container by this name (a prior crashed run,
-    // or a manual `docker stop`) used to make `docker run --name` below fail with "the container
-    // name ... is already in use" — correctly thrown as an error (see the `!r.ok` check below),
-    // but that meant every future deploy stayed permanently wedged until an operator manually
-    // removed it by hand. Idempotent teardown first (same `rm -f ... || true` shape every other
-    // start-fresh path in this codebase already uses) makes a stopped-but-present accessory
-    // self-heal on the very next deploy instead.
-    docker::docker_remove(host, name);
-
-    print("  starting accessory " + name + " on " + host);
-    let ports = if cfg.contains("ports") { cfg.ports } else { #{} };
-    let envs = if cfg.contains("envs") { cfg.envs } else { #{} };
-    let volumes = if cfg.contains("volumes") { cfg.volumes } else { #{} };
-    let network = if cfg.contains("network") { cfg.network } else { "" };
-    let cmd = if cfg.contains("cmd") { cfg.cmd } else { "" };
-
-    let r = docker::docker_run(host, image, name, #{
-        ports: ports,
-        envs: envs,
-        volumes: volumes,
-        network: network,
-        extra: cmd,
-    });
-    if !r.ok {
-        throw "Failed to start accessory " + name + " on " + host + ":\n" + r.stderr;
-    }
-
-    // `docker run -d`'s exit code only reflects that the container
-    // STARTED — it says nothing about whether it's still running a moment later. A misconfigured
-    // accessory (e.g. a database given the wrong credentials) can exit almost immediately after
-    // starting, and `r.ok` alone can't tell that apart from a genuinely healthy start — the app
-    // would then deploy against a dead accessory with no signal anything went wrong. This is
-    // deliberately NOT a full health check (accessories have no `health_path` concept in this
-    // stdlib) — just a brief re-probe to catch the "exited almost immediately" case.
-    // A dry run started nothing, so there is nothing to verify.
-    if is_dry_run() {
-        return;
-    }
-    sleep(1);
-    if !docker::docker_container_running(host, name) {
-        throw "Accessory " + name + " on " + host + " exited immediately after starting — check " +
-              "its logs (`docker logs " + name + "` on " + host + ", e.g. via `nrg ssh " + host +
-              "`) for why.";
-    }
-}
-
-// accessory_run(host, name, image) — 3-arg overload (defaults).
-fn accessory_run(host, name, image) {
-    accessory_run(host, name, image, #{})
-}
-
-// accessory_stop(host, name) — stop a long-lived accessory container, keeping it (and its named
-// volumes) around for a later accessory_restart/accessory_upgrade. Idempotent: a no-op, not an
-// error, if the accessory isn't running (matches docker_stop's own `|| true` semantics one level
-// up, so a caller never has to check first).
-fn accessory_stop(host, name) {
-    if !docker::docker_container_running(host, name) {
-        print("  accessory " + name + " already stopped on " + host);
-        return;
-    }
-    print("  stopping accessory " + name + " on " + host);
-    docker::docker_stop(host, name);
-}
-
-// accessory_restart(host, name) — restart the EXISTING accessory container in place (`docker
-// restart`), reusing whatever image/config it's already running — NOT a re-create, and no image
-// argument because none is needed. Useful to pick up a config change delivered via a mounted
-// volume, or clear a stuck process, without touching the image itself. For an image bump, use
-// accessory_upgrade instead — restarting the same container can never change what image it runs.
-fn accessory_restart(host, name) {
-    print("  restarting accessory " + name + " on " + host);
-    let r = docker::docker_restart(host, name);
-    if !r.ok {
-        throw "Failed to restart accessory " + name + " on " + host + ":\n" + r.stderr;
-    }
-}
-
-// accessory_upgrade(host, name, image, cfg) / accessory_upgrade(host, name, image) — bump an
-// existing accessory to a new image, keeping its named volume(s). This is the route
-// accessory_run itself can never provide: accessory_run's "already running" check is BY NAME
-// only, so a running "myapp-db" container permanently blocks it from ever noticing an image
-// bump — the first `postgres:16` -> `postgres:17` this stdlib had no answer for. Pulls the NEW
-// image FIRST (matching deploy()'s own pull-before-transaction ordering) so a bad
-// tag or registry-auth failure throws with the OLD container still up, instead of destroying it
-// first and only then discovering the new image can't run. Only after that succeeds does it stop
-// and remove the OLD container (never `-v`, so named volumes are untouched — a bind-mounted host
-// path is unaffected either way, since removing a container never touches the host filesystem),
-// then start `name` fresh on the NEW image via accessory_run itself, reusing its own
-// start-and-verify logic so a misconfigured new image that exits immediately is caught exactly
-// the way a fresh accessory_run would catch it.
-//   cfg: #{ ports: #{}, envs: #{}, volumes: #{}, network: "", cmd: "" }  — same shape as
-//   accessory_run's; pass the SAME cfg you deployed the old image with, unless the upgrade is
-//   also changing ports/envs/etc.
-fn accessory_upgrade(host, name, image, cfg) {
-    print("  upgrading accessory " + name + " to " + image + " on " + host);
-    docker::docker_pull(host, image);
-    docker::docker_stop(host, name);
-    docker::docker_remove(host, name);
-    // The remove above is only planned in a dry run, so accessory_run's running check would
-    // still see the old container and report it as already running.
-    if is_dry_run() {
-        start_accessory(host, name, image, cfg);
-    } else {
-        accessory_run(host, name, image, cfg);
-    }
-}
-
-// accessory_upgrade(host, name, image) — 3-arg overload (defaults).
-fn accessory_upgrade(host, name, image) {
-    accessory_upgrade(host, name, image, #{})
-}
-
+fn accessory_run(host, name, image, cfg) { accessories::accessory_run(host, name, image, cfg) }
+fn accessory_run(host, name, image) { accessories::accessory_run(host, name, image) }
+fn accessory_stop(host, name) { accessories::accessory_stop(host, name) }
+fn accessory_restart(host, name) { accessories::accessory_restart(host, name) }
+fn accessory_upgrade(host, name, image, cfg) { accessories::accessory_upgrade(host, name, image, cfg) }
+fn accessory_upgrade(host, name, image) { accessories::accessory_upgrade(host, name, image) }
 // ---------------------------------------------------------------------------
 // Private helpers
 // ---------------------------------------------------------------------------
 
-// extract_version(image) — the image TAG: the part after the last `:` that comes AFTER the last
-// `/`, else "latest". Splitting on the last `:` of the WHOLE ref is wrong for a registry-with-port
-// reference like `registry.example.com:5000/app` — that `:5000` is the registry port, not a tag,
-// and would yield the invalid container-name fragment `5000/app` (issue #28). So we look at the
-// last path segment only.
-private fn extract_version(image) {
-    let segs = image.split("/");
-    let last = segs[segs.len() - 1];      // e.g. "app:v2", "app", or "5000" is impossible here
-    if last.contains(":") {
-        let tagparts = last.split(":");
-        tagparts[tagparts.len() - 1]
-    } else {
-        "latest"
-    }
-}
 
-// extract_repo(image) — the bare repo (everything except the trailing `:<tag>` identified the
-// same way extract_version identifies it), used by keep_images pruning to ask "what other
-// tags of THIS SAME repo exist on the host?" A Docker/Podman image name's last path segment can
-// contain at most one `:` (the tag separator) — the registry-host:port ambiguity extract_version
-// documents is already resolved by only ever splitting the LAST `/`-segment.
-private fn extract_repo(image) {
-    let segs = image.split("/");
-    let last = segs[segs.len() - 1];
-    if last.contains(":") {
-        let name = last.split(":")[0];
-        let prefix = segs.extract(0..segs.len() - 1);
-        if prefix.is_empty() { name } else { join(prefix, "/") + "/" + name }
-    } else {
-        image // no tag at all — the whole string is already the repo
-    }
-}
-
-// lock_host_for(hosts) -> string — the host the cross-machine deploy lock is anchored on:
-// the ALPHABETICALLY-FIRST host, not `hosts[0]`. Two operators deploying the exact same fleet
-// with a differently-ordered host array (e.g. `["web2","web1"]` vs `["web1","web2"]`) must
-// still contend for the SAME lock, or the whole mutual-exclusion guarantee silently evaporates.
-// Sorts a COPY — `hosts.sort()` would mutate the caller's
-// own array in place, reordering the actual rolling-deploy sequence (deploy() iterates `hosts`
-// in the caller's given order deliberately; only the LOCK's host choice should be order-
-// independent). `nrg lock` (native Rust) already documents this exact "alphabetically sorted,
-// not deploy order" convention for its own auto-detect — see StateStore::hosts_for.
-private fn lock_host_for(hosts) {
-    let sorted = hosts;
-    sorted.sort();
-    sorted[0]
-}
-
-// acquire_deploy_lock(lock_host, lock_dir, service) — throws if `lock_dir` already exists on
-// `lock_host` (another deploy/rollback of this service is in progress, possibly from a different
-// machine), or if the `mkdir` itself couldn't even run (SSH-level failure, unrelated to
-// contention). `mkdir` is the atomic exclusive-create primitive here — no separate compare-and-
-// swap needed, since a plain directory create either succeeds (lock acquired) or fails with
-// "File exists" (already held), and those two outcomes are distinguished by stderr content the
-// same way this codebase's existing probe classifiers distinguish failure kinds.
-// The `holder` file written after is best-effort diagnostics ONLY — its own failure does not
-// undo the already-acquired lock, so it's never checked.
 private fn acquire_deploy_lock(lock_host, lock_dir, service) {
     remote_lock_acquire(lock_host, lock_dir);
 }

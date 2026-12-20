@@ -43,7 +43,7 @@ brew install inou/nrg/nrg
 Or pin it per project with [mise](https://mise.jdx.dev):
 
 ```bash
-mise use --pin github:inou/nrgize-rs@0.4.1
+mise use --pin github:inou/nrgize-rs@0.5.0
 ```
 
 Check it worked with `nrg --version`. For checksums, pinning a version and the optional tools, see [Getting started](docs/getting-started.md#install).
@@ -115,6 +115,20 @@ nrg run ship v1
 `nrg` builds and pushes the image, pulls it on each host, sets up Caddy on each host if it is not running (it listens on ports 80 and 443), starts the new container, waits for `/up` to answer, and then switches traffic to it. If a step fails, it tries to undo the earlier ones; see [Safety and limits](docs/safety.md) for when you may need to step in.
 
 Upgrading from 0.1.x? See the [0.2.0 notes](docs/releases/v0.2.0.md).
+
+## Checking a rollout and recovering a release
+
+With [nrg 0.5.0](docs/releases/v0.5.0.md) or later, you can preview a task, check the deployed fleet and select a saved release.
+
+```bash
+nrg validate ship v2
+nrg run ship v2 --dry-run --json
+nrg status shop --check
+nrg history shop
+nrg rollback shop --to v1 --dry-run
+```
+
+Validation and dry runs evaluate trusted scripts and can read live hosts. After an interrupted switch, preview recovery with `nrg reconcile shop --host web1`. Add `--apply` to clear the journal once the saved release, container and route agree. See the [recovery checks](docs/cli.md#nrg-reconcile) and [deployment options](docs/deploy.md).
 
 ## Documentation
 

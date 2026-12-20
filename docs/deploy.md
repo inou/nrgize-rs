@@ -165,7 +165,7 @@ Until the whole fleet passes, the old containers keep running. If a later host f
 
 The unwinding does not touch your database. If you ran a `pre_deploy` migration, it stays applied unless you set `pre_deploy_undo` (which runs only if every host was restored). See [Database migrations](#database-migrations).
 
-What `nrg` cannot undo: if your network drops, or `nrg` is killed, in the middle of a switch, it cannot know which version Caddy points at. In that case it keeps the new container and leaves a transition journal (`shop.transition.<host>` in state) for you to check. The next deploy to that host refuses to start (`Unreconciled deployment transition for shop on web1; verify remote routing and containers before clearing this journal.`) until you have checked and cleared it. To clear it, call `state_del("shop.transition.web1")` in a script, or use `nrg remove shop --host web1 --yes --purge-state` if you intend to remove the container and its deployment records. See [Known limits](safety.md#known-limits).
+What `nrg` cannot undo: if your network drops, or `nrg` is killed, in the middle of a switch, it cannot know which version Caddy points at. In that case it keeps the new container and leaves a transition journal (`shop.transition.<host>` in state) for you to check. The next deploy to that host refuses to start (`Unreconciled deployment transition for shop on web1; verify remote routing and containers before clearing this journal.`) until you have checked and cleared it. Run `nrg reconcile shop --host web1` to inspect it. Use `--apply` to clear a verified record, or use `nrg remove shop --host web1 --yes --purge-state` if you intend to remove the container and its deployment records. See [Known limits](safety.md#known-limits).
 
 ## Options
 
@@ -185,6 +185,12 @@ Put these in the map you pass as the fourth argument to `deploy()`. Every key is
 | `health_consecutive` | `1` | Passes in a row required. Raise it for apps that flap while booting. |
 | `domain` | none | Caddy uses this hostname to match requests and obtain a certificate. Without it, you need a separate TLS configuration. |
 | `proxy_version` | `"2"` | Caddy image tag, used when `nrg` starts Caddy. It does not replace a Caddy that is already running. |
+| `history_limit` | `10` | Number of recent snapshots to retain, minimum 2. Current and previous snapshots of recorded hosts also survive. |
+| `pin_digest` | `false` | Pull the tag on the first host, read Docker’s manifest digest and use that digest for the whole fleet, migration and future rollback. An unsupported pull format stops deployment. Dry runs use a placeholder. |
+| `canary` | `0` | Number of hosts in the first batch, in the order supplied. |
+| `batch_size` | fleet size | Maximum hosts per subsequent batch. Hosts still switch sequentially. |
+| `batch_pause` | `0` | Seconds to wait between successful batches. |
+| `batch_check` | none | Trusted shell command run on every host in each completed batch. Failure unwinds the whole rollout. |
 | `keep_images` | unset | Keep only the newest N other tags of the image on each host. The current and previous tags are always kept. |
 | `pre_deploy` | none | Command run once in the new image before traffic moves. See [Database migrations](#database-migrations). |
 | `pre_deploy_version` | none | Command that prints the database schema version, such as `bin/rails db:version`. `nrg` reads it before and after `pre_deploy`. Needs `pre_deploy`. See [Database migrations](#database-migrations). |
@@ -352,7 +358,7 @@ If you set neither and your machine differs from the first host, a real deploy s
 
 ## Rolling back
 
-`nrg` remembers the image that was running before the current one, as `shop.prev`. Plan the rollback:
+Each host has a previous snapshot. The service-wide `shop.prev` key remains for compatibility. Preview the selected hosts and image before rolling back.
 
 ```console
 $ nrg rollback shop --dry-run
@@ -372,7 +378,15 @@ $ nrg rollback shop --image ghcr.io/acme/shop:v0
 
 You can also call it from a script, as in the example at the top: `deploy::rollback(global::HOSTS, "shop")`.
 
-The default target is only the one previous image. Older versions need `--image`.
+Each host keeps its own previous release. Rolling back web1 leaves web2’s target intact. If hosts have conflicting targets, choose a snapshot explicitly or operate on one host at a time.
+
+```sh
+nrg history shop
+nrg rollback shop --to v40 --dry-run
+nrg rollback shop --to '#3'
+```
+
+A snapshot restores the saved container options. Its image must still be available in the registry. A rollback keeps the database unchanged unless you request a supported migration undo. A tag can move, so use `pin_digest: true` or provide a digest to reproduce the same image.
 
 Three things to know:
 
@@ -474,7 +488,7 @@ shop
     web2                         target localhost:13000        [offline]
 ```
 
-`previous` is the image `nrg rollback` goes back to. `--offline` reads only the saved state. Without it, `nrg status` also asks each host whether the container is running.
+The service header describes the last deployment. Read the host rows for each host’s rollback target after a partial rollout. `--offline` reads only saved state. Online checks compare the image, published ports and Caddy route with the saved target.
 
 To show a maintenance page, call `proxy_maintenance` from `std/caddy`. With `true` it answers every request with a 503. With `false` it sends traffic back to the `target` you give it. Each deploy picks a new port, so read the target from state:
 

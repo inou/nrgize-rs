@@ -49,6 +49,10 @@ Everything `nrg` writes goes in `.energize/`:
 
 To commit the encrypted secrets and nothing else, use the `.gitignore` block in [Secrets](secrets.md#what-to-commit).
 
+## Sharing deployment state
+
+Set `NRG_STATE_DIR` to an existing absolute directory dedicated to one project, owned by the invoking user with mode `0700`. Use a mounted filesystem with cross-machine advisory locks and atomic rename. All runners must see the same files and use the same locking protocol. The state, backup and both locks live directly in this directory. Scripts, destination secret files and audit logs stay in the local project. An empty directory starts with empty state. Move an existing state file while all deployments are stopped before switching runners. Never put this directory inside a build context. See [encrypted state](secrets.md#secrets-in-deployment-history).
+
 ## Locks
 
 Three locks work at different places. Two of them keep runs apart; the third guards directory releases.
@@ -175,11 +179,11 @@ To recover, look at the file. If it is damaged, copy the backup over it and run 
 cp .energize/state.json.bak .energize/state.json
 ```
 
-A state file written by a newer `nrg` is also refused. Upgrade `nrg` instead of downgrading the file.
+An unsupported file format stops the run. Upgrade all controllers together. Older writers can change the compatibility keys without advancing per-host history. Before the first upgrade, confirm the fleet agrees with the recorded current and previous images. Older state cannot reconstruct earlier host differences.
 
 **The state file can contain secrets in plain text.** After each deploy, `deploy()` saves the full config under the key `<service>.config`, and the previous one under `<service>.prev_config`. If you passed a secret into `envs` with `reveal(secret("..."))`, the real value is saved. `rollback()` needs it to start the old container with the same settings.
 
-The `0600` mode protects the file from other users on the same machine. Nothing else does, so:
+Retained snapshots in `<service>.history` can contain those values too. Use [secret references and age encryption](secrets.md#secrets-in-deployment-history) to protect state. File mode `0600` limits local access. Secure every copy you make.
 
 - Never commit `.energize/`, apart from the encrypted secrets files.
 - Do not upload `.energize/` as a CI artifact.
@@ -314,11 +318,11 @@ The limits apply to `ssh_exec`, `local_exec`, steps, and the standard library ca
 
 What `nrg` does not do:
 
-- **Rollback goes back one step.** `nrg rollback` redeploys the image saved as `<service>.prev`, or the image you give with `--image`. It does not keep a history of versions to pick from. By default the database and volume data stay as they are. [Rollback with `--undo-pre-deploy`](deploy.md#undoing-the-migration) can run a saved migration undo after the container rollback. It cannot restore lost volume data.
+- **Rollback depends on retained images.** `nrg rollback` selects the previous release per host. Use `nrg history` and `--to` for older snapshots, or supply an explicit image with `--image`. By default the database and volume data stay as they are. [Rollback with `--undo-pre-deploy`](deploy.md#undoing-the-migration) can run a saved migration undo after the container rollback. It cannot restore lost volume data.
 - **`--dest` separates state, not containers.** `--dest staging` keeps its own state and secrets, but the container is always named `<service>-web`. Two destinations on one host would replace each other. Give each destination its own hosts.
 - **`http_*` calls are not under the command time limit.** `http_get` and the others have their own timeout, 30 seconds by default, and nothing stops a script from retrying them for longer. They also do not follow redirects. A redirect is returned as the answer.
 - **Interrupted runs do not resume.** `nrg` never continues a run on its own. After a crash, a Ctrl-C or a lost connection, run `nrg audit --incomplete` and `nrg status shop`, work out where the run stopped, and only then retry.
-- **Interrupted cutovers need you.** If a traffic switch is cut off or its result is unclear, `nrg` keeps the new container and a record of the switch (`<service>.transition.<host>` in the state file). The next deploy to that host refuses to run until you check which version is live and clear the record. In a script, `state_del("shop.transition.web1")` clears it. Only use `nrg remove shop --host web1 --yes --purge-state` if you also intend to remove the container and its saved deployment records.
+- **Interrupted cutovers need you.** If a traffic switch is cut off or its result is unclear, `nrg` keeps the new container and a record of the switch (`<service>.transition.<host>` in the state file). The next deploy to that host refuses to run until you check which version is live and clear the record. Run `nrg reconcile shop --host web1` to inspect it and add `--apply` to clear a verified record. Only use `nrg remove shop --host web1 --yes --purge-state` if you also intend to remove the container and its saved deployment records.
 - **A fleet can end up mixed.** A rolling deploy across several hosts undoes itself if it fails, but if the control machine dies or the network drops half way, some hosts can run the new image and some the old one. Run `nrg status shop` to see which.
 - **Transactions are only as good as your undo code.** `transaction()` runs your `on_rollback` code in reverse order after a failure, and carries on if one of them fails. Steps without an `on_rollback` are not undone. Ctrl-C is checked between operations, not in the middle of one.
 - **`docker_cleanup` works on the whole host.** It runs `container prune -f` and `image prune -f`: it removes all stopped containers and all dangling images on the host, for every service. Call it only where that is acceptable.

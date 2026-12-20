@@ -96,7 +96,7 @@ pub fn register(engine: &mut Engine, ctx: SharedCtx) {
 
 /// Percent-encode every byte that is not an RFC 3986 unreserved character. Shared by the
 /// `url_encode` builtin and its secret-derivative registration, so the two can never disagree.
-fn percent_encode(s: &str) -> String {
+pub(crate) fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {

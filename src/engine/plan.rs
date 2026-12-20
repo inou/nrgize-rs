@@ -1,7 +1,7 @@
 //! The dry-run plan log: a record of the side effects a run WOULD perform.
 
 /// One side-effecting action that dry-run recorded instead of executing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
 pub struct PlannedAction {
     /// Short kind tag: "local", "ssh", "ssh-all", "ssh-stdin", "local-stdin", "write",
     /// "state", "check", "rollback".

@@ -30,6 +30,9 @@ nrg <command> --help  # list the flags of one command
 | [`nrg audit`](#nrg-audit) | Show the history of past runs. |
 | [`nrg logs`](#nrg-logs) | Read a service's container logs from every host. |
 | [`nrg app exec`](#nrg-app-exec) | Run a command inside a live container. |
+| [`nrg validate`](#nrg-validate) | Check the selected task or script. |
+| [`nrg history`](#nrg-history) | List retained container releases. |
+| [`nrg reconcile`](#nrg-reconcile) | Inspect unfinished traffic switches. |
 | [`nrg rollback`](#nrg-rollback) | Go back to the previous image. |
 | [`nrg remove`](#nrg-remove) | Stop and remove a service's container. |
 | [`nrg lock`](#nrg-lock) | Look at, take or release a service's deploy lock. |
@@ -484,7 +487,7 @@ nrg status [service] [--offline] [--check] [--json]
 | --- | --- | --- |
 | `[service]` | every service in state | The service name you gave `deploy()`. |
 | `--offline` | off | Do not contact the hosts. Show only what `.energize/state.json` recorded. Cannot be combined with `--check`. |
-| `--check` | off | Exit with a non-zero code unless every recorded host is running and not unhealthy. |
+| `--check` | off | Fail for stopped, unreachable or unhealthy containers, mixed versions, pending transitions, image drift or an unverifiable Caddy route or port. Legacy records without images receive only the running and health checks. |
 | `--json` | off | Print a JSON list of services and host probes. |
 
 ```sh
@@ -619,12 +622,34 @@ nrg app exec shop --host web1 -- ls /app               # run once and return
 
 Without `-i`, the command runs to the end without a terminal, and its exit code becomes the exit code of `nrg`. That makes it safe in scripts and CI. With `-i`, `nrg` hands your terminal to the container.
 
+## `nrg validate`
+
+`nrg validate [task] [args...] [--file <path>]` evaluates the top level and optionally a task using dry-run semantics. For example, `nrg validate ship v42` exercises the options your script builds for that release. A plain `nrg validate` leaves function bodies uncalled. Only run trusted scripts. Real reads, including commands given to `ssh_probe`, still run. Validation checks the path taken and cannot predict changes on the host.
+
+For a machine-readable plan, use `nrg run ship v42 --dry-run --json`. The same flags work on `exec` and `rollback`. Standard output contains a JSON object with `schema_version`, `status`, `execution_verified` and an ordered `actions` array. Each action includes its kind, optional host and redacted detail. Diagnostics go to standard error. Check the exit code before using a plan.
+
+## `nrg history`
+
+`nrg history <service> [--json]` lists retained releases newest first in the selected destination. Each record has an ID, version, image, timestamp and participating hosts. Current hosts can differ after a partial rollout. The JSON report omits configuration and migration commands. Legacy state can only supply the last two images and may lack dates.
+
+## `nrg reconcile`
+
+`nrg reconcile <service> [--host <host>] [--dry-run | --apply]` previews recovery by default. It checks the canonical container, image, published port and Caddy route. For pending transitions it also checks the candidate and old names and probes the saved health path. Inspect any leftover containers and resolve ambiguous routing manually before retrying.
+
+With `--apply`, nrg takes the state and remote deployment locks, repeats the checks and clears verified transition records together. If any selected host is uncertain it exits nonzero and preserves all records. It never removes containers or rewrites traffic routes.
+
+```sh
+nrg status shop --check --json
+nrg reconcile shop --host web1 --dry-run
+nrg reconcile shop --host web1 --apply
+```
+
 ## `nrg rollback`
 
 Put a service back on its previous image.
 
 ```sh
-nrg rollback <service> [--host <host>]... [--image <image>] [--undo-pre-deploy] [--dry-run] [--lock-timeout <seconds>] [--file <path>]
+nrg rollback <service> [--host <host>]... [--image <image> | --to <version>] [--undo-pre-deploy] [--dry-run] [--lock-timeout <seconds>] [--file <path>]
 ```
 
 You do not need a `rollback` function in your script. `nrg` calls the standard library's rollback for you.
@@ -633,6 +658,7 @@ You do not need a `rollback` function in your script. `nrg` calls the standard l
 | --- | --- | --- |
 | `<service>` | required | The service name you gave `deploy()`. |
 | `--host <host>` | every recorded host | Roll back this host only. Repeat for more. |
+| `--to <version>` | previous release per host | Replay the newest matching version or exact snapshot ID such as `'#3'`, including its saved options. Incompatible with `--image`. A newly added host with no predecessor needs an explicit target when rolled back alone. |
 | `--image <image>` | the saved previous image | Roll back to this exact image. An empty value is refused, so an unset shell variable cannot fall back silently. |
 | `--undo-pre-deploy` | off | After the containers are rolled back, also run the `pre_deploy_undo` the current release was deployed with. Refused up front if there is none saved. See [Undoing the migration](deploy.md#undoing-the-migration). |
 | `--dry-run` | off | Print the plan and change nothing. No lock, no state writes. |
@@ -711,7 +737,7 @@ nrg remove shop --yes --purge-state    # remove, then forget the deploy
 
 `nrg remove` does not touch the shared Caddy proxy or any accessories. The container is force-removed at once, so requests in flight can be dropped, and the proxy keeps its route to the old container until you change it.
 
-A container that is already gone counts as removed. If any host fails, the exit code is non-zero and `--purge-state` is skipped. Shared version, image, configuration and runtime keys are deleted only if this invocation removed every recorded host. This includes `--host` when it names the only recorded host. The keys `<service>.pre_deploy_probe`, `<service>.release_hosts` and `<service>.undone_images` can remain. Treat the state file and its backup as sensitive even after a purge.
+A container that is already gone counts as removed. If any host fails, the exit code is non-zero and `--purge-state` is skipped. Shared version, image, configuration and runtime keys are deleted only if this invocation removed every recorded host. This includes `--host` when it names the only recorded host. A full purge includes deployment history and migration metadata. An outstanding transition on an unselected host prevents a full purge. A partial purge retains historical snapshots and removes the selected host from current membership. Treat the state file and its backup as sensitive even after a purge.
 
 ## `nrg lock`
 

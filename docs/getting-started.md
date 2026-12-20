@@ -28,10 +28,10 @@ curl -fsSL https://raw.githubusercontent.com/inou/nrgize-rs/main/scripts/install
 To install a fixed version, run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/inou/nrgize-rs/main/scripts/install.sh | sh -s -- --version v0.4.1
+curl -fsSL https://raw.githubusercontent.com/inou/nrgize-rs/main/scripts/install.sh | sh -s -- --version v0.5.0
 ```
 
-To install into another folder, replace `--version v0.4.1` with `--bin-dir DIR`.
+To install into another folder, replace `--version v0.5.0` with `--bin-dir DIR`.
 
 With Homebrew:
 
@@ -44,10 +44,10 @@ brew install inou/nrg/nrg
 With [mise](https://mise.jdx.dev), which records the version in the project's `mise.toml` so everyone on the project runs the same `nrg`:
 
 ```bash
-mise use --pin github:inou/nrgize-rs@0.4.1
+mise use --pin github:inou/nrgize-rs@0.5.0
 ```
 
-Specifying `@0.4.1` selects that release explicitly. mise downloads the release build for your system, and `--pin` writes the exact version instead of `latest`. `nrg` is then on your `PATH` inside the project folder if your shell has mise activated; otherwise run it as `mise exec -- nrg`.
+Specifying `@0.5.0` selects that release explicitly. mise downloads the release build for your system, and `--pin` writes the exact version instead of `latest`. `nrg` is then on your `PATH` inside the project folder if your shell has mise activated; otherwise run it as `mise exec -- nrg`.
 
 With Cargo (Rust 1.95 or newer), install the `nrgize` crate from crates.io. The executable is called `nrg`.
 
@@ -65,7 +65,7 @@ Check the installed version. The Homebrew tap can lag behind a new GitHub releas
 
 ```console
 $ nrg --version
-nrg 0.4.1
+nrg 0.5.0
 ```
 
 ### Homebrew troubleshooting
@@ -246,7 +246,7 @@ PLAN (dry run — no changes made):
   ...
   ssh     web1       docker run -d --restart unless-stopped --name 'shop-web-v1-<auto>' ...
   ...
-56 action(s), 2 host(s). 0 executed.
+57 action(s), 2 host(s). 0 executed.
 ```
 
 Read [Deploying containers](deploy.md) before the first real run. It covers the Dockerfile, registry login, server setup and rollback. See [Secrets](secrets.md) for how to supply registry credentials.

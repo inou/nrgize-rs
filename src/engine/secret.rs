@@ -12,7 +12,7 @@ pub const MIN_SECRET_LEN: usize = 6;
 /// A secret value. Deliberately NOT convertible to `String` in scripts: the only ways to get
 /// the plaintext are `reveal()` / `sh_quote()`, so every plaintext use is explicit.
 #[derive(Clone)]
-pub struct Secret(String);
+pub struct Secret(String, String);
 
 // Hand-written so Rust-side `{:?}` (error messages, container debug) can NEVER print the
 // plaintext — a derived Debug would emit `Secret("plaintext")`.
@@ -23,8 +23,9 @@ impl std::fmt::Debug for Secret {
 }
 
 impl Secret {
+    #[cfg(test)]
     pub fn new(value: String) -> Self {
-        Secret(value)
+        Secret(value, String::new())
     }
     pub fn reveal(&self) -> &str {
         &self.0
@@ -250,11 +251,12 @@ pub fn register(engine: &mut Engine, ctx: SharedCtx) {
                 }
                 // Register the plaintext for redaction.
                 ctx.secrets.lock().unwrap().insert(value.clone());
-                Ok(Secret::new(value))
+                Ok(Secret(value,name.into()))
             },
         );
     }
 
+    engine.register_fn("secret_name", |s: Secret| s.1);
     // reveal(secret) -> String   (explicit un-wrap)
     engine.register_fn("reveal", |s: Secret| -> String { s.reveal().to_string() });
 

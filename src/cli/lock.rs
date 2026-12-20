@@ -3,25 +3,8 @@
 //! for operators who need to inspect or forcibly clear a held lock without SSHing to the lock
 //! host by hand.
 //!
-//! The lock is a plain directory: an atomic `mkdir /tmp/nrg-deploy-lock-<service>` on ONE host
-//! IS the lock (no separate compare-and-swap needed — `mkdir` either creates it or fails with
-//! "File exists"), holding a best-effort `holder` file naming who/when. This command mirrors
-//! that exact convention directly in Rust — no Rhai engine involved, the same native-Rust
-//! pattern `nrg status`/`nrg logs`/`nrg app exec`/`nrg remove` already use for host management —
-//! so a lock taken by a real `deploy()`/`rollback()` call and one taken by `nrg lock acquire`
-//! are indistinguishable to each other.
-//!
-//! CAVEAT: the lock host is the alphabetically-first host of the SPECIFIC `hosts` ARRAY the
-//! deploy/rollback call that's holding it was given (`lock_host_for`, `lib/deploy.rhai`; it was originally `hosts[0]`, which was
-//! order-dependent) — a transient, in-flight choice never persisted to state.
-//! `StateStore::hosts_for(service)` returns every host EVER recorded for the service, sorted
-//! alphabetically — NOT scoped to a single deploy's fleet, so it can be a DIFFERENT list than the
-//! one the holding call actually used (a fleet that's grown or shrunk since). Auto-picking from
-//! that unscoped list would silently target the WRONG host whenever it differs from the holding
-//! call's own array — acquiring/releasing a lock that doesn't correspond to any real in-flight
-//! deploy, or reporting a false "not locked" while a real lock sits on a different host entirely.
-//! So this command only auto-picks when EXACTLY one host is recorded (no ambiguity possible);
-//! with more than one, it refuses and lists them, requiring `--host` explicitly.
+//! Deploys lock every host in sorted order. Manual operations affect just one
+//! host. Require an explicit selection whenever several hosts are recorded.
 
 use crate::engine::runner::{CommandRunner, RawOutput, RealRunner};
 use crate::engine::secret::posix_quote;
@@ -55,7 +38,7 @@ pub struct LockTargetArgs {
     /// Service name (the `service` argument passed to `deploy()`/`rollback()`).
     pub service: String,
 
-    /// Target this host instead of the first host recorded in state for this service.
+    /// Target this host when several are recorded in state.
     #[arg(long)]
     pub host: Option<String>,
 }
@@ -65,7 +48,7 @@ pub struct LockReleaseArgs {
     /// Service name (the `service` argument passed to `deploy()`/`rollback()`).
     pub service: String,
 
-    /// Target this host instead of the first host recorded in state for this service.
+    /// Target this host when several are recorded in state.
     #[arg(long)]
     pub host: Option<String>,
 
@@ -100,10 +83,7 @@ fn resolve_host(service: &str, host: &Option<String>) -> Result<String, String> 
         )),
         1 => Ok(hosts.remove(0)),
         _ => Err(format!(
-            "{service:?} has {} hosts recorded ({}) — the real lock host can't be guessed from \
-             this list (`deploy()`/`rollback()` anchor the lock on the alphabetically-first host \
-             of the SPECIFIC hosts array THAT call was given, which can differ from every host \
-             ever recorded for this service — e.g. a fleet that's grown or shrunk since). Pass \
+            "{service:?} has {} hosts recorded ({}). Pass \
              --host to target one directly.",
             hosts.len(),
             hosts.join(", ")

@@ -178,22 +178,6 @@ pub fn run_rollback(
                     .insert(format!("nrg.runtime.{suffix}"), value);
             }
         }
-        fn register(ctx: &SharedCtx, value: &serde_json::Value) {
-            match value {
-                serde_json::Value::String(s) if !s.is_empty() => ctx.register_secret(s),
-                serde_json::Value::Array(a) => {
-                    for v in a {
-                        register(ctx, v);
-                    }
-                }
-                serde_json::Value::Object(o) => {
-                    for v in o.values() {
-                        register(ctx, v);
-                    }
-                }
-                _ => (),
-            }
-        }
         // The schema-version probe record is kept OUT of `.config` on purpose (its tokens are short
         // and would redact unrelated output); only its command is registered, like `pre_deploy`.
         if let Some(rec) = state.get(&format!("{service}.pre_deploy_probe")) {
@@ -208,7 +192,7 @@ pub fn run_rollback(
         for key in ["config", "prev_config"] {
             if let Some(config) = state.get(&format!("{service}.{key}")) {
                 if let Ok(value) = serde_json::from_str(&config) {
-                    register(&ctx, &value);
+                    super::releases::register_config(&ctx, &value);
                 }
             }
         }
@@ -244,6 +228,7 @@ fn attempt_rollback(
     let source = r#"
         import "std/deploy" as deploy;
         let __nrg_cfg = #{};
+        if has_session("nrg.rollback.to") { __nrg_cfg.to = session_get("nrg.rollback.to"); }
         if __nrg_image != "" { __nrg_cfg.image = __nrg_image; }
         if __nrg_undo { __nrg_cfg.undo_pre_deploy = true; }
         deploy::rollback(__nrg_hosts, __nrg_service, __nrg_cfg);

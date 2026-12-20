@@ -6,6 +6,7 @@ pub mod eval;
 pub mod interrupt;
 pub mod journal;
 pub mod plan;
+pub mod releases;
 pub mod remote_lock;
 pub mod runner;
 pub mod secret;

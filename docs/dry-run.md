@@ -51,7 +51,7 @@ PLAN (dry run — no changes made):
   ...
   ssh     web1                   docker rename 'shop-web-v1-<auto>' 'shop-web' [planned; execution-unverified]
   ...
-56 action(s), 2 host(s). 0 executed.
+57 action(s), 2 host(s). 0 executed.
 Reads ran against the hosts' current state (an unreachable host is assumed absent); mutations returned synthetic success, nothing carries across steps, and waits are assumed to pass.
 ```
 
@@ -138,7 +138,7 @@ The host column is `-` when a row is not tied to one host.
 The last lines tell you how much was done:
 
 ```text
-56 action(s), 2 host(s). 0 executed.
+57 action(s), 2 host(s). 0 executed.
 ```
 
 `0 executed` means no planned change ran. The rows are in the order the script would run them.

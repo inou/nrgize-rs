@@ -118,6 +118,7 @@ pub fn is_valid_dest_name(s: &str) -> bool {
 pub struct StateStore {
     root: Option<PathBuf>,
     persistent: bool,
+    encrypted: bool,
     data: BTreeMap<String, String>,
     /// The active destination namespace, `None` for the default/unnamespaced one.
     /// Every `get`/`set`/`del` is transparently prefixed with `"<dest>/"` before touching `data`;
@@ -135,6 +136,7 @@ impl StateStore {
         StateStore {
             root: None,
             persistent: false,
+            encrypted: false,
             data: BTreeMap::new(),
             dest: None,
         }
@@ -144,16 +146,30 @@ impl StateStore {
     /// (legitimate first run). A PRESENT but unparseable file is FATAL — we refuse to run
     /// rather than silently resetting deploy history (the old `unwrap_or_default()` bug).
     pub fn load(root: &Path) -> Result<Self, String> {
+        validate_state_dir()?;
+        let encrypted = match std::env::var("NRG_STATE_ENCRYPT") {
+            Ok(v) if v == "1" => true,
+            Err(std::env::VarError::NotPresent) => false,
+            _ => return Err("NRG_STATE_ENCRYPT must be 1 or unset".into()),
+        };
         let path = state_path(root);
         match fs::read_to_string(&path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(StateStore {
                 root: Some(root.to_path_buf()),
                 persistent: true,
+                encrypted,
                 data: BTreeMap::new(),
                 dest: None,
             }),
             Err(e) => Err(format!("cannot read state file {}: {e}", path.display())),
             Ok(content) => {
+                let wrapped = content.starts_with("ENC[");
+                let content = if wrapped {
+                    crate::secrets::decrypt_value(content.trim(), &identity()?)?
+                } else {
+                    content
+                };
+                let encrypted = wrapped || encrypted;
                 let file: StateFile = serde_json::from_str(&content).map_err(|e| {
                     // Only point at the backup if it actually exists — the `.bak` write is
                     // best-effort, so advertising a file that may never have been written
@@ -185,6 +201,7 @@ impl StateStore {
                 Ok(StateStore {
                     root: Some(root.to_path_buf()),
                     persistent: true,
+                    encrypted,
                     data: file.data,
                     dest: None,
                 })
@@ -200,9 +217,18 @@ impl StateStore {
         Ok(StateStore {
             root: Some(root.to_path_buf()),
             persistent: false,
+            encrypted: false,
             data: loaded.data,
             dest: None,
         })
+    }
+
+    /// Verify the key pair before an operation can change the fleet.
+    pub fn check_writable(&self) -> Result<(), String> {
+        if self.encrypted && self.persistent {
+            seal("nrg state key check")?;
+        }
+        Ok(())
     }
 
     /// Scope this store to `dest` — every subsequent `get`/`set`/`del` is
@@ -338,13 +364,6 @@ impl StateStore {
         values: BTreeMap<String, String>,
         deleted: &[String],
     ) -> Result<(), String> {
-        if values
-            .keys()
-            .chain(deleted.iter())
-            .any(|k| !Self::key_is_namespace_safe(k))
-        {
-            return Err("state keys cannot contain '/'".into());
-        }
         self.with_write_lock(|s| s.update_locked(values, deleted))
     }
 
@@ -353,6 +372,13 @@ impl StateStore {
         values: BTreeMap<String, String>,
         deleted: &[String],
     ) -> Result<(), String> {
+        if values
+            .keys()
+            .chain(deleted.iter())
+            .any(|k| !Self::key_is_namespace_safe(k))
+        {
+            return Err("state keys cannot contain '/'".into());
+        }
         self.reload_from_disk()?;
         let previous = self.data.clone();
         for key in deleted {
@@ -369,12 +395,16 @@ impl StateStore {
     }
 
     /// Purge also replaces the automatic backup so deleted credentials are not retained there.
-    pub fn purge(&mut self, deleted: &[String]) -> Result<(), String> {
+    pub fn purge(
+        &mut self,
+        values: BTreeMap<String, String>,
+        deleted: &[String],
+    ) -> Result<(), String> {
         self.with_write_lock(|s| {
-            s.update_locked(Default::default(), deleted)?;
+            s.update_locked(values, deleted)?;
             if s.persistent {
                 if let Some(root) = &s.root {
-                    let temp = tempfile::NamedTempFile::new_in(root.join(".energize"))
+                    let temp = tempfile::NamedTempFile::new_in(state_dir(root))
                         .map_err(|e| e.to_string())?;
                     fs::copy(state_path(root), temp.path())
                         .map_err(|e| format!("state purged but backup sanitization failed: {e}"))?;
@@ -417,7 +447,7 @@ impl StateStore {
             (Some(root), true) => root.clone(),
             _ => return f(self),
         };
-        let dir = root.join(".energize");
+        let dir = state_dir(&root);
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let file = fs::OpenOptions::new()
             .create(true)
@@ -442,7 +472,9 @@ impl StateStore {
             return Ok(());
         }
         if let Some(root) = self.root.clone() {
-            self.data = StateStore::load(&root)?.data;
+            let loaded = StateStore::load(&root)?;
+            self.encrypted |= loaded.encrypted;
+            self.data = loaded.data;
         }
         Ok(())
     }
@@ -463,7 +495,7 @@ impl StateStore {
         let Some(root) = &self.root else {
             return Ok(()); // ephemeral: nothing to persist
         };
-        let dir = root.join(".energize");
+        let dir = state_dir(root);
         fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
         let path = state_path(root);
         let bak = backup_path(root);
@@ -475,9 +507,22 @@ impl StateStore {
         let json = serde_json::to_string_pretty(&file)
             .map_err(|e| format!("cannot serialize state: {e}"))?;
 
+        let json = if self.encrypted { seal(&json)? } else { json };
         if path.exists() {
-            let _ = fs::copy(&path, &bak); // best-effort backup
-            set_owner_only(&bak); // the backup carries the same (possibly secret) data
+            // On opt-in, migrate the previous cleartext snapshot as well. Never
+            // open the published backup for writing or inherit a loose file mode.
+            let old = fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let old = if self.encrypted && !old.starts_with("ENC[") {
+                seal(&old)?
+            } else {
+                old
+            };
+            let mut backup = tempfile::NamedTempFile::new_in(&dir).map_err(|e| e.to_string())?;
+            std::io::Write::write_all(&mut backup, old.as_bytes()).map_err(|e| e.to_string())?;
+            backup.as_file().sync_all().map_err(|e| e.to_string())?;
+            backup
+                .persist(&bak)
+                .map_err(|e| format!("cannot save state backup: {e}"))?;
         }
 
         // A uniquely-named temp file IN THE SAME DIR (so the rename stays on one filesystem and is
@@ -508,29 +553,70 @@ impl StateStore {
     }
 }
 
-/// Restrict a file to owner read/write (0600) on unix. No-op (and harmless) elsewhere.
-fn set_owner_only(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+fn identity() -> Result<PathBuf, String> {
+    crate::secrets::find_key_file_checked()?
+        .ok_or_else(|| "Encrypted state requires .nrg-key".to_string())
+}
+
+fn seal(text: &str) -> Result<String, String> {
+    let recipient =
+        crate::secrets::find_pubkey_file()?.ok_or("Encrypted state requires .nrg-key.pub")?;
+    let token = crate::secrets::encrypt_value(text, &recipient)?;
+    // Refuse to publish with a mismatched public key.
+    if crate::secrets::decrypt_value(&token, &identity()?)? != text {
+        return Err("Cannot verify encrypted state".into());
     }
-    #[cfg(not(unix))]
-    let _ = path;
+    Ok(token)
+}
+
+fn state_dir(root: &Path) -> PathBuf {
+    std::env::var_os("NRG_STATE_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join(".energize"))
+}
+
+fn validate_state_dir() -> Result<(), String> {
+    if let Some(path) = std::env::var_os("NRG_STATE_DIR") {
+        let path = PathBuf::from(path);
+        if !path.is_absolute() || !path.is_dir() {
+            return Err(
+                "NRG_STATE_DIR must be an existing absolute directory dedicated to this project"
+                    .into(),
+            );
+        }
+        if let Some(e) = crate::trust::untrusted_reason(&path) {
+            return Err(format!("Untrusted NRG_STATE_DIR: {e}"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::metadata(&path)
+                .map_err(|e| e.to_string())?
+                .permissions()
+                .mode()
+                & 0o077
+                != 0
+            {
+                return Err("NRG_STATE_DIR must be private (mode 0700)".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn state_path(root: &Path) -> PathBuf {
-    root.join(".energize").join("state.json")
+    state_dir(root).join("state.json")
 }
 fn backup_path(root: &Path) -> PathBuf {
-    root.join(".energize").join("state.json.bak")
+    state_dir(root).join("state.json.bak")
 }
 
 /// Open (creating if needed) the advisory lock file for a root. The returned `RwLock<File>`
 /// must be kept alive by the caller; calling `.write()` on it takes the exclusive flock,
 /// released when the guard (and the `RwLock`) drop at the end of the run.
 pub fn open_lock(root: &Path) -> io::Result<fd_lock::RwLock<fs::File>> {
-    let dir = root.join(".energize");
+    validate_state_dir().map_err(io::Error::other)?;
+    let dir = state_dir(root);
     fs::create_dir_all(&dir)?;
     let f = fs::OpenOptions::new()
         .create(true)
@@ -543,7 +629,12 @@ pub fn open_lock(root: &Path) -> io::Result<fd_lock::RwLock<fs::File>> {
 
 /// The canonical lock key for a root (resolves symlinks so aliases share one lock).
 pub fn lock_key(root: &Path) -> String {
-    root.canonicalize()
+    let path = if std::env::var_os("NRG_STATE_DIR").is_some() {
+        state_dir(root)
+    } else {
+        root.to_path_buf()
+    };
+    path.canonicalize()
         .unwrap_or_else(|_| root.to_path_buf())
         .to_string_lossy()
         .into_owned()

@@ -35,9 +35,9 @@ recipe::standard_deploy(#{
     health_path:       "/health/",
     envs: #{
         "DJANGO_SETTINGS_MODULE": SERVICE + ".settings.production",
-        "DATABASE_URL":           reveal(secret("DATABASE_URL")),
+        "DATABASE_URL":           secret("DATABASE_URL"),
         "REDIS_URL":              env_or("REDIS_URL", "redis://" + recipe::db_hostname(DB_HOST) + ":6379/0"),
-        "SECRET_KEY":             reveal(secret("DJANGO_SECRET_KEY")),
+        "SECRET_KEY":             secret("DJANGO_SECRET_KEY"),
         // Split this on commas in settings.py. The health probe uses localhost.
         "ALLOWED_HOSTS":          DOMAIN + ",localhost",
         "PYTHONUNBUFFERED":       "1",

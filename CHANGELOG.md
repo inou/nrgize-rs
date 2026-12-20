@@ -8,6 +8,31 @@ The full release notes for each tag live in [`docs/releases/`](docs/releases/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-20
+
+See the [release and upgrade guide](docs/releases/v0.5.0.md).
+
+### Added
+
+- Retain per-host deployment history. Use `nrg history` and `nrg rollback --to` to inspect and replay snapshots.
+- Check the running image, published port and Caddy route with `nrg status --check`. Preview interrupted switches with `nrg reconcile` and clear verified records with `--apply`.
+- Validate a task with `nrg validate` and export redacted plans with `--dry-run --json`.
+- Configure canaries, batch checks, pauses, digest pinning, shared state and age encryption. Direct secrets in application environments resolve again on rollback.
+
+### Changed
+
+- Deploys reject unknown configuration keys and unresolved transitions before migrations. Administrative audit entries record the operation, service and explicit host where applicable.
+- The deployment library separates configuration checks, rollout, migrations, retention and accessories. State publishes release snapshots with legacy keys in one update.
+
+### Fixed
+
+- A partial rollback preserves other hosts’ rollback targets. Repeating a deployment preserves the rollback tag during pruning.
+- Runtime and SSH failures prevent state purge. Removing a subset of hosts preserves outstanding transitions elsewhere.
+
+### Upgrading
+
+Upgrade all writers together. Older clients do not maintain the history and cannot read encrypted state. Existing state seeds history from the available current and previous image. Review old configurations for revealed secrets before sharing or backing up the files. See [state storage](docs/safety.md#state-file) and [secret references](docs/secrets.md#secrets-in-deployment-history).
+
 ## [0.4.1] - 2026-12-17
 
 See the [upgrade notes](docs/releases/v0.4.1.md) for existing starter files.
@@ -251,7 +276,8 @@ release was published, see 0.1.3). See [v0.1.2 notes](docs/releases/v0.1.2.md).
 - Secrets and remote builds use private temporary files; decrypted files are published only
   after authentication succeeds; replay and compensation redaction improved.
 
-[Unreleased]: https://github.com/inou/nrgize-rs/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/inou/nrgize-rs/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/inou/nrgize-rs/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/inou/nrgize-rs/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/inou/nrgize-rs/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/inou/nrgize-rs/compare/v0.2.0...v0.3.0

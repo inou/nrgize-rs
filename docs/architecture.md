@@ -20,7 +20,9 @@ You do not need it to write deploy scripts. For that, start with [Writing script
 | `src/engine/context.rs` | `RunCtx`, the state shared by one `nrg` run, and `EffectMode` (live or dry run). |
 | `src/engine/runner.rs` | `CommandRunner`: the one place builtins start `ssh` and local processes. |
 | `src/engine/builtins/` | The functions scripts call: `exec.rs`, `transfer.rs`, `http.rs`, `probe.rs`, `state.rs`, `steps.rs`, `preflight.rs`, `util.rs`. |
-| `src/engine/state.rs` | The state file `.energize/state.json`, its lock and project-root discovery. |
+| `src/engine/state.rs` | State, backups, optional age encryption, project-root discovery and locking. |
+| `src/engine/releases.rs` | Typed release snapshots, per-host current and previous IDs, history retention and legacy state import. |
+| `lib/deploy.rhai` | Fleet transaction, release commit, cleanup and rollback. The embedded module includes `lib/rollout.rhai` so compensation closures share its scope. Configuration, migration, accessory and retention helpers are separate modules. |
 | `src/engine/secret.rs` | The `Secret` type, shell quoting and the redaction of output. |
 | `src/engine/transaction.rs` | `transaction()` and `on_rollback()`. |
 | `src/engine/types.rs` | The result types scripts see: `ExecResult` and `HttpResponse`. |
@@ -227,12 +229,14 @@ Before anything runs, `run_fn` checks that the name is a valid identifier, that 
 
 ## State
 
-`StateStore` keeps the values behind `state_get` and `state_set` in `.energize/state.json` in the project root. The file has a `version` and a `data` map.
+`StateStore` keeps the values behind `state_get` and `state_set` in `.energize/state.json` in the project root. The decoded file has a `version` and a `data` map. With `NRG_STATE_DIR`, the state, backup and locks all use the shared directory. With `NRG_STATE_ENCRYPT=1`, the next write encrypts the state and backup using age.
+
+A deploy journals each candidate before starting it. After every host passes its checks, one `state_update` publishes the release history, compatibility keys and per-host targets. Cleanup clears the corresponding transition only after promotion and retirement succeed. An interruption leaves evidence for `nrg reconcile`.
 
 - **Finding the root.** `nrg` walks up from the current folder until it finds `.energize`, `energize.toml` or `.nrg-key`. If it finds no marker, the current folder is the root, unless that folder is `$HOME`, which `nrg` refuses. `.git` is not a marker. A folder with a marker must belong to you and must not be writable by others (`src/trust.rs`).
 - **Writing.** Each `state_set` re-reads the file, changes the value and writes it by saving a backup, writing a temporary file, syncing it and renaming it over the old one. A crash cannot leave half a file.
 - **A broken file.** A missing file is an empty state. A file that exists but cannot be parsed stops the run, so your deploy history is never reset silently.
-- **Locking.** A live run takes an exclusive lock on `.energize/state.lock` with `fd-lock`, and prints a waiting message if another run holds it. A run started inside a script reuses its parent's lock. It finds the parent through the `NRG_STATE_LOCK` variable, which holds the project path and the parent's process id.
+- **Locking.** A live run takes an exclusive lock on `.energize/state.lock` with `fd-lock`, and prints a waiting message if another run holds it. A run started inside a script reuses its parent's lock. It finds the parent through the `NRG_STATE_LOCK` variable, which holds the lock scope and the parent's process id.
 - **Dry runs.** A dry run takes no lock and writes no file. It loads the state into memory with `StateStore::load_overlay`, whose writes go nowhere.
 
 See [Safety and limits](safety.md) for the three kinds of locks.

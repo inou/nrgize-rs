@@ -495,6 +495,20 @@ let msg = "say \"hi\"";
 let body = "{\"text\":" + json_string(msg) + "}";   // {"text":"say \"hi\""}
 ```
 
+## Deployment metadata
+
+These functions support `std/deploy`. Treat the returned configuration as sensitive, including in dry runs.
+
+| Function | Result |
+| --- | --- |
+| `secret_name(value)` | Name of a tagged secret for a replayable reference. |
+| `pinned_image(image, pull_output)` | Repository and SHA-256 manifest digest from a successful Docker pull. Throws if the digest is absent or invalid. |
+| `release_history(service)` | JSON history in this destination, including private configuration. |
+| `release_previous(service, host)` | Previous image and version for one host, or an empty map. |
+| `runtime_container_absent(code, message)` | True for an explicit missing container from the runtime. |
+| `release_target(service, hosts, selector)` | Snapshot map for a version, image or `#ID`. An empty selector chooses the previous release of the requested hosts. |
+| `release_snapshot(service, record, limit)` | Updated JSON history for the caller to publish atomically with the release. |
+
 ## Next
 
 - [Standard library](stdlib.md) for `deploy()` and the other ready-made modules built on these builtins.

@@ -6,6 +6,14 @@ use rhai::module_resolvers::{FileModuleResolver, ModuleResolversCollection, Stat
 use rhai::{Engine, Module, Scope};
 use std::path::PathBuf;
 
+// Rhai looks up compensation closures in the transaction's defining module.
+// Compile the private single-host implementation into that same module.
+const DEPLOY: &str = concat!(
+    include_str!("../../lib/deploy.rhai"),
+    "\n",
+    include_str!("../../lib/rollout.rhai")
+);
+
 /// (bare name, verbatim source) for every core stdlib module, embedded at COMPILE TIME —
 /// deliberately NOT `lib/examples/*`, which are full sample `Energize.rhai` files meant to be
 /// copied by hand as a project's OWN starting point, not imported as library modules.
@@ -26,7 +34,14 @@ const EMBEDDED: &[(&str, &str)] = &[
     ("caddy", include_str!("../../lib/caddy.rhai")),
     ("healthcheck", include_str!("../../lib/healthcheck.rhai")),
     ("registry", include_str!("../../lib/registry.rhai")),
-    ("deploy", include_str!("../../lib/deploy.rhai")),
+    (
+        "deploy_config",
+        include_str!("../../lib/deploy_config.rhai"),
+    ),
+    ("retention", include_str!("../../lib/retention.rhai")),
+    ("migration", include_str!("../../lib/migration.rhai")),
+    ("accessories", include_str!("../../lib/accessories.rhai")),
+    ("deploy", DEPLOY),
     ("recipe", include_str!("../../lib/recipe.rhai")),
     ("notify", include_str!("../../lib/notify.rhai")),
     ("sqlite", include_str!("../../lib/sqlite.rhai")),

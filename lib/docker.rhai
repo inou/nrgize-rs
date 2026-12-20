@@ -314,7 +314,7 @@ fn docker_pull_all(hosts, tag) {
 // EXTRA `KEY=VALUE` lines into the container's environment — effectively letting a value smuggle
 // in arbitrary additional env vars the caller never intended. Called once per key before any
 // env-file line is built, so the failure happens up front, not mid-write.
-private fn validate_env_entry(k, v) {
+fn validate_env_entry(k, v) {
     if k.contains("\n") || k.contains("\r") {
         throw "docker env var name " + k.to_debug() + " contains a newline, which would inject " +
               "extra lines into the env-file.";
@@ -516,27 +516,7 @@ fn docker_remove(host, name) {
 // denied, daemon down, ...) is now surfaced as a real failure instead of masked.
 fn docker_rename(host, old_name, new_name) {
     let cmd = rt::container_cmd() + " rename " + sh_quote(old_name) + " " + sh_quote(new_name);
-    let r = ssh_exec(host, cmd);
-    if r.ok {
-        return r;
-    }
-    // An SSH-transport failure (dropped connection, auth failure, ...) never reached the remote
-    // shell at all, so there's no docker-level result to reclassify — surface it unchanged.
-    if r.exit_code == -1 {
-        return r;
-    }
-    // The command DID run on the host and the runtime itself reported failure. Only the
-    // idempotent "already renamed away" case is downgraded to success; anything else stays a
-    // real failure. Matched case-insensitively against BOTH stdout and stderr merged: Docker
-    // phrases this "Error: No such container: X", but Podman (a first-class supported runtime,
-    // lib/runtime.rhai) phrases it differently ("no container with name or ID ... found: no such
-    // container") — an exact-case, Docker-only match would misclassify a benign idempotent retry
-    // on Podman as a real failure and raise a false alarm.
-    let combined = (r.stdout + r.stderr).to_lower();
-    if combined.contains("no such container") {
-        return #{ ok: true, exit_code: 0, stdout: r.stdout, stderr: r.stderr, host: host };
-    }
-    r
+    absent_is_ok(ssh_exec(host, cmd))
 }
 
 // docker_restart(host, name) — restart an existing container in place, reusing whatever
@@ -717,7 +697,7 @@ fn docker_logs(host, name) {
 }
 
 private fn absent_is_ok(r) {
-    if !r.ok && r.exit_code != 255 && r.exit_code != -1 && (r.stdout + r.stderr).to_lower().contains("no such container") {
+    if !r.ok && runtime_container_absent(r.exit_code, r.stdout + "\n" + r.stderr) {
         return #{ok: true, exit_code: 0, stdout: r.stdout, stderr: r.stderr, host: r.host};
     }
     r
