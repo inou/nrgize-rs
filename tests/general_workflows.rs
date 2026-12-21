@@ -580,8 +580,12 @@ fn framework_recipes_are_optional_overridable_maps() {
         root,
         r#"
         import "std/release_recipes" as recipes;
-        let all = [recipes::rails(#{}), recipes::django(#{}), recipes::nextjs(#{}), recipes::phoenix(#{}), recipes::laravel(#{})];
+        let onrush = recipes::onrush(#{});
+        let all = [recipes::rails(#{}), recipes::django(#{}), recipes::nextjs(#{}), recipes::phoenix(#{}), recipes::laravel(#{}), onrush];
         for cfg in all { if cfg.build == "" || cfg.contains("activate") || cfg.contains("migrate") { throw "unexpected policy in recipe"; } }
+        if onrush.env.RUSH_ENV != "production" || onrush.build != "sh deploy/build.sh" { throw "incorrect Onrush defaults"; }
+        let custom = recipes::onrush(#{build: "cargo build --release --locked", env: #{PORT: "8080"}});
+        if custom.build != "cargo build --release --locked" || custom.env.RUSH_ENV != "production" || custom.env.PORT != "8080" { throw "Onrush override lost"; }
         let cfg = recipes::phoenix(#{build: "custom build", env: #{CUSTOM: "value"}, prepare: "artifact", activate: "supervisor", health: "healthcheck"});
         if cfg.build != "custom build" || cfg.env.MIX_ENV != "prod" || cfg.env.CUSTOM != "value" { throw "override lost"; }
     "#,

@@ -21,6 +21,7 @@ pub enum Template {
     Nextjs,
     Phoenix,
     Laravel,
+    Onrush,
 }
 
 impl Template {
@@ -32,6 +33,7 @@ impl Template {
             Template::Nextjs => include_str!("../../lib/examples/nextjs.rhai"),
             Template::Phoenix => include_str!("../../lib/examples/phoenix.rhai"),
             Template::Laravel => include_str!("../../lib/examples/laravel.rhai"),
+            Template::Onrush => include_str!("../../lib/examples/onrush.rhai"),
         }
     }
 }
@@ -99,14 +101,7 @@ mod tests {
 
     #[test]
     fn templates_import_the_embedded_stdlib_and_nothing_from_disk() {
-        for t in [
-            Template::Release,
-            Template::Rails,
-            Template::Django,
-            Template::Nextjs,
-            Template::Phoenix,
-            Template::Laravel,
-        ] {
+        for t in Template::value_variants() {
             assert!(t.source().contains("import \"std/"));
             assert!(!t.source().contains("import \"lib/"));
         }

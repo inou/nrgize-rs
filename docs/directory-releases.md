@@ -213,7 +213,7 @@ Hosts deploy one after another. If activation on web2 fails, nrg tries to restor
 
 ## Framework defaults
 
-`std/release_recipes` has `rails`, `django`, `nextjs`, `phoenix` and `laravel`. Each takes your config and fills in a `build` command and, except for `django`, an environment variable. Your own keys win.
+`std/release_recipes` has `rails`, `django`, `nextjs`, `phoenix`, `laravel` and `onrush`. Each takes your config and fills in a `build` command and, except for `django`, an environment variable. Your own keys win.
 
 | Recipe | Environment variable |
 |---|---|
@@ -222,6 +222,7 @@ Hosts deploy one after another. If activation on web2 fails, nrg tries to restor
 | `phoenix` | `MIX_ENV=prod` |
 | `laravel` | `APP_ENV=production` |
 | `django` | none |
+| [`onrush`](#onrush-with-systemd) | `RUSH_ENV=production` |
 
 ```rhai
 import "std/release" as release;
@@ -251,7 +252,37 @@ fn rollback(version) {
 
 The dry run shows the added step `Release build: bundle install && bundle exec rails assets:precompile`. The recipe also sets `RAILS_ENV=production` for every hook, but the plan does not print environment variables.
 
-The recipes do not install Ruby, Node or a database, and do not write your service files. You still provide `prepare`, `activate` and `health`. See the [Standard library](stdlib.md) for what each recipe adds.
+Set up the build tools, database access and service on each host. You still provide `prepare`, `activate` and `health`. See the [Standard library](stdlib.md) for what each recipe adds.
+
+## Onrush with systemd
+
+In the Onrush app, run `rush gen deployment` and stage the source, `Cargo.lock` and generated `deploy/` scripts in `/srv/staged/myapp` on the host. Install Rust and the matching `rush` CLI there. The recipe runs `sh deploy/build.sh` inside the new release. The generated script builds the app binary with Cargo and digests static assets. Override `build` if your project builds differently.
+
+Configure an existing [systemd unit](#systemd) with `WorkingDirectory=/srv/myapp/current` and `ExecStart=/bin/sh deploy/start.sh`. Supply `RUSH_ENV=production`, the public HTTPS origin in `RUSH_HOST`, `SECRET_KEY_BASE` and `DATABASE_URL` through the service manager. Use an absolute SQLite path outside `releases/` or a shared database. The recipe’s `env` applies to release hooks only.
+
+```rhai
+import "std/release_recipes" as recipes;
+import "std/systemd" as sd;
+
+fn config() {
+    recipes::onrush(#{
+        prepare: "cp -R /srv/staged/myapp/. .",
+        sudo: true,
+        health: "curl -fsS --retry 5 --retry-connrefused --max-time 3 http://127.0.0.1:4321/health",
+        keep: 3
+    })
+}
+
+fn ship(version) {
+    sd::deploy("web1", "/srv/myapp", version, "myapp.service", config());
+}
+
+fn back(version) {
+    sd::rollback("web1", "/srv/myapp", version, "myapp.service", config());
+}
+```
+
+Preview with `nrg run ship v42 --dry-run`. Check the [backup and migration plan](stdlib.md#stdsqlite) for SQLite before deploying. The recipe leaves migrations to the application. Use `nrg run back v41` to restart a retained, schema-compatible version. See [Onrush in containers](examples.md#onrush-in-containers) for the Docker alternative.
 
 ## Next
 

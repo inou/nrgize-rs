@@ -9,7 +9,7 @@ permalink: /
 # Energize
 {: #energize-nrg }
 
-[v0.6.0](releases/v0.6.0.md){: .nrg-version aria-label="Release notes for version 0.6.0" }
+[v0.6.1](releases/v0.6.1.md){: .nrg-version aria-label="Release notes for version 0.6.1" }
 
 Deploy over SSH with small Rhai scripts. Run `nrg` on your machine. Your servers need no agent.
 {: .nrg-lead }
@@ -68,7 +68,7 @@ flowchart LR
     R -- pull --> D
 ```
 
-**New in [0.6.0](releases/v0.6.0.md)** — [verify live traffic](deploy.md#final-verification) for a fixed time before commit, [resume a partial rollout](deploy.md#resumable-batches), or [restart a systemd unit](directory-releases.md#systemd). Compare releases with `nrg diff shop` and investigate alerts with `nrg dashboard shop --alerts`.
+**New in [0.6.1](releases/v0.6.1.md)** — Deploy an Onrush app with [`nrg init --template onrush`](examples.md#onrush-in-containers) for containers or [`recipes::onrush`](directory-releases.md#onrush-with-systemd) for directory releases.
 
 ## Pick your path
 

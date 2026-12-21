@@ -184,7 +184,7 @@ Run a script from the first line to the last.
 nrg exec [file] [--dry-run [--json]] [--lock-timeout <seconds>]
 ```
 
-Use `nrg exec` when your script does its work at the top level, with no functions. The framework starters from `nrg init --template rails`, `django`, `nextjs`, `phoenix` and `laravel` work this way. Use [`nrg run`](#nrg-run) when your script has named functions.
+Use `nrg exec` when your script does its work at the top level, with no functions. The framework starters from `nrg init --template rails`, `django`, `nextjs`, `phoenix`, `laravel` and `onrush` work this way. Use [`nrg run`](#nrg-run) when your script has named functions.
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
@@ -212,7 +212,7 @@ nrg init [--template <name>]
 
 | Flag | Default | Meaning |
 | --- | --- | --- |
-| `--template <name>` | the generic starter | One of `release`, `rails`, `django`, `nextjs`, `phoenix`, `laravel`. |
+| `--template <name>` | the generic starter | One of `release`, `rails`, `django`, `nextjs`, `phoenix`, `laravel`, `onrush`. |
 
 ```sh
 nrg init
@@ -229,6 +229,7 @@ The generic starter has two functions, `deploy` and `uptime`. Both talk to `user
 | *(none)* | `deploy()` and `uptime()` over SSH. |
 | `release` | A directory release with `deploy(version)` and `rollback(version)`. See [Directory releases](directory-releases.md). |
 | `rails`, `django`, `nextjs`, `phoenix`, `laravel` | A full container deploy for that framework. See [Recipes](examples.md). |
+| `onrush` | [Onrush container](examples.md#onrush-in-containers) on one host with persistent SQLite and an HTTP check on `/health`. |
 
 ```sh
 nrg init --template release

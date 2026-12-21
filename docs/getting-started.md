@@ -17,7 +17,7 @@ flowchart LR
     C -->|"needs a change"| A
 ```
 
-Already running nrg? Read the [0.6.0 upgrade guide](releases/v0.6.0.md) before updating controllers that share state. For a build directory, binary or existing systemd unit, see [Choosing a deployment mode](guides.md#choosing-a-deployment-mode).
+See [what’s new in 0.6.1](releases/v0.6.1.md). If you’re upgrading from 0.5.0, read the [0.6.0 upgrade guide](releases/v0.6.0.md) before updating controllers that share state. For a build directory, binary or existing systemd unit, see [Choosing a deployment mode](guides.md#choosing-a-deployment-mode).
 
 ## Install
 
@@ -30,10 +30,10 @@ curl -fsSL https://raw.githubusercontent.com/inou/nrgize-rs/main/scripts/install
 To install a fixed version, run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/inou/nrgize-rs/main/scripts/install.sh | sh -s -- --version v0.6.0
+curl -fsSL https://raw.githubusercontent.com/inou/nrgize-rs/main/scripts/install.sh | sh -s -- --version v0.6.1
 ```
 
-To install into another folder, replace `--version v0.6.0` with `--bin-dir DIR`.
+To install into another folder, replace `--version v0.6.1` with `--bin-dir DIR`.
 
 With Homebrew:
 
@@ -46,10 +46,10 @@ brew install inou/nrg/nrg
 With [mise](https://mise.jdx.dev), which records the version in the project's `mise.toml` so everyone on the project runs the same `nrg`:
 
 ```bash
-mise use --pin github:inou/nrgize-rs@0.6.0
+mise use --pin github:inou/nrgize-rs@0.6.1
 ```
 
-Specifying `@0.6.0` selects that release explicitly. mise downloads the release build for your system, and `--pin` writes the exact version instead of `latest`. `nrg` is then on your `PATH` inside the project folder if your shell has mise activated; otherwise run it as `mise exec -- nrg`.
+Specifying `@0.6.1` selects that release explicitly. mise downloads the release build for your system, and `--pin` writes the exact version instead of `latest`. `nrg` is then on your `PATH` inside the project folder if your shell has mise activated; otherwise run it as `mise exec -- nrg`.
 
 With Cargo (Rust 1.95 or newer), install the `nrgize` crate from crates.io. The executable is called `nrg`.
 
@@ -67,7 +67,7 @@ Check the installed version. The Homebrew tap can lag behind a new GitHub releas
 
 ```console
 $ nrg --version
-nrg 0.6.0
+nrg 0.6.1
 ```
 
 ### Homebrew troubleshooting
@@ -117,7 +117,7 @@ If `nrg ssh` works and those two conditions hold, scripts can use the name `web1
 
 ## Create a script
 
-Run `nrg init` in your project folder:
+For a framework-specific script, choose a [starter template](examples.md#starter-templates) such as [Onrush](examples.md#onrush-in-containers). For the generic script used in this guide, run `nrg init` in your project folder.
 
 ```console
 $ nrg init

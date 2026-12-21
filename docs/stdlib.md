@@ -29,7 +29,7 @@ Run it with `nrg run ship`, or add `--dry-run` to see the plan first.
 | `std/deploy` | Rolling container deploys, rollbacks and accessory containers | [Deploying containers](deploy.md) |
 | `std/release` | Versioned directories on a host, switched with a `current` symlink | [Directory releases](directory-releases.md) |
 | `std/systemd` | Deploy and roll back directory releases served by an existing systemd unit | [Systemd](directory-releases.md#systemd) |
-| `std/release_recipes` | Build defaults for Rails, Django, Next.js, Phoenix and Laravel | [Directory releases](directory-releases.md) |
+| `std/release_recipes` | Build defaults for Rails, Django, Next.js, Phoenix, Laravel and Onrush | [Directory releases](directory-releases.md) |
 | `std/recipe` | One call that logs in to a registry, starts accessories and deploys | [Recipes](examples.md) |
 | `std/docker` | Build, push, pull, run, stop and inspect containers | none |
 | `std/caddy` | Run Caddy and switch traffic to a new container | [Deploying containers](deploy.md) |
@@ -205,12 +205,13 @@ fn deploy(version) { release::deploy("web1", "/srv/shop", version, config()); }
 | `nextjs(cfg)` | `NODE_ENV=production` | `npm ci --include=dev && npm run build` |
 | `phoenix(cfg)` | `MIX_ENV=prod` | `mix deps.get`, `mix compile`, `mix assets.deploy`, `mix release` |
 | `laravel(cfg)` | `APP_ENV=production` | `composer install`, then `artisan` config, route and view caches |
+| `onrush(cfg)` | `RUSH_ENV=production` | `sh deploy/build.sh` from `rush gen deployment`. See [Onrush with systemd](directory-releases.md#onrush-with-systemd). |
 
 Keys you pass in `env` are added to the defaults. Any other key you pass replaces the default. The recipes do not install runtimes or databases.
 
 ## std/recipe
 
-One call for the usual container deploy: log in to the registry, start accessories, deploy. The templates from `nrg init --template rails` (and `django`, `nextjs`, `phoenix`, `laravel`) use it.
+The [framework starters](examples.md#starter-templates) use `recipe::standard_deploy` to log in to the registry, start any accessories and deploy the app.
 
 ```rhai
 import "std/recipe" as recipe;
@@ -595,7 +596,7 @@ A step is a map: `name`, `run`, and optionally `expect_exit` (default `0`), `tim
 
 ## std/sqlite
 
-Run these tasks where the database file and the Onrush app are mounted.
+Run these tasks where the database file and the Onrush app are mounted. For the [Onrush container starter](examples.md#onrush-in-containers), this requires access to the named volume.
 The app needs a migrations directory for rehearsal. Install `rush` on PATH and set `DATABASE_URL` to the live SQLite file. The
 destination directory must already exist and should be on independent storage.
 

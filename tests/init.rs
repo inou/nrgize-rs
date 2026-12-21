@@ -60,6 +60,7 @@ fn init_template_scaffolds_a_framework_starter_using_the_embedded_stdlib() {
         ("nextjs", "NODE_ENV"),
         ("phoenix", "PHX_SERVER"),
         ("laravel", "APP_ENV"),
+        ("onrush", "RUSH_ENV"),
     ] {
         let dir = tempfile::tempdir().unwrap();
 
@@ -85,14 +86,23 @@ fn init_template_scaffolds_a_framework_starter_using_the_embedded_stdlib() {
 
 #[cfg(unix)]
 #[test]
-fn framework_starters_plan_deployments_with_private_accessories() {
+fn framework_starters_plan_deployments_with_expected_storage() {
     use std::os::unix::fs::PermissionsExt;
-    for (template, migration, port) in [
-        ("rails", "bin/rails db:migrate", 5432),
-        ("django", "python manage.py migrate --noinput", 5432),
-        ("laravel", "php artisan migrate --force", 3306),
-        ("phoenix", "bin/migrate", 5432),
-        ("nextjs", "", 5432),
+    for (template, migration, binding) in [
+        ("rails", "bin/rails db:migrate", "10.0.0.3:5432:5432"),
+        (
+            "django",
+            "python manage.py migrate --noinput",
+            "10.0.0.3:5432:5432",
+        ),
+        (
+            "laravel",
+            "php artisan migrate --force",
+            "10.0.0.3:3306:3306",
+        ),
+        ("phoenix", "bin/migrate", "10.0.0.3:5432:5432"),
+        ("nextjs", "", "10.0.0.3:5432:5432"),
+        ("onrush", "", "myapp-data:/data"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let ssh = dir.path().join("ssh");
@@ -113,6 +123,13 @@ fn framework_starters_plan_deployments_with_private_accessories() {
             }
             "django" => r#"cfg.ALLOWED_HOSTS == "myapp.example.com,localhost""#,
             "phoenix" => r#"cfg.PHX_HOST == deployed.domain"#,
+            "onrush" => {
+                r#"deployed.container_port == 4321 && deployed.health_path == "/health" &&
+                cfg.PORT == "4321" && cfg.BIND_IP == "0.0.0.0" &&
+                cfg.RUSH_ENV == "production" && cfg.RUSH_HOST == "https://" + deployed.domain &&
+                cfg.DATABASE_URL == "sqlite:/data/myapp.db" &&
+                cfg.SECRET_KEY_BASE.secret_ref == "SECRET_KEY_BASE""#
+            }
             _ => r#"cfg.DATABASE_URL != ()"#,
         };
         let file = dir.path().join("Energize.rhai");
@@ -150,13 +167,20 @@ if !({env_check}) {{ throw "incorrect {template} environment"; }}
         }
         let output = cmd.assert().success().get_output().clone();
         let plan = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            plan.contains(&format!("10.0.0.3:{port}:{port}")),
-            "{template}: {plan}"
-        );
+        assert!(plan.contains(binding), "{template}: {plan}");
+        if template == "onrush" {
+            let mut web = plan
+                .lines()
+                .filter(|l| l.contains("docker run -d") && l.contains("myapp-web"));
+            let start = web.next().expect("expected Onrush web container");
+            assert!(start.contains(binding) && start.contains("ghcr.io/myorg/myapp:v1.2.3"));
+            assert!(web.next().is_none(), "SQLite must stay on one host");
+        }
         assert!(plan.contains("myapp.example.com"), "{template}: {plan}");
         assert!(
-            !plan.contains("secretpw") && !plan.contains("probe failed"),
+            !plan.contains("secretpw")
+                && !String::from_utf8_lossy(&output.stderr).contains("secretpw")
+                && !plan.contains("probe failed"),
             "{template}: {plan}"
         );
         if !migration.is_empty() {

@@ -43,12 +43,14 @@ brew install inou/nrg/nrg
 Or pin it per project with [mise](https://mise.jdx.dev):
 
 ```bash
-mise use --pin github:inou/nrgize-rs@0.6.0
+mise use --pin github:inou/nrgize-rs@0.6.1
 ```
 
 Check it worked with `nrg --version`. For checksums, pinning a version and the optional tools, see [Getting started](docs/getting-started.md#install).
 
 ## Your first deploy
+
+For a framework starter, see [Recipes](docs/examples.md#starter-templates). Onrush apps can use [`nrg init --template onrush`](docs/examples.md#onrush-in-containers) for containers or [`recipes::onrush`](docs/directory-releases.md#onrush-with-systemd) for directory releases. Both options are available from [0.6.1](docs/releases/v0.6.1.md).
 
 Before you start, you need:
 

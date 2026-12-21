@@ -19,6 +19,10 @@ fn django(cfg) {
 fn nextjs(cfg) {
     merge(#{ env: #{ NODE_ENV: "production" }, build: "npm ci --include=dev && npm run build" }, cfg)
 }
+// rush gen deployment generates the build script with the app's binary name.
+fn onrush(cfg) {
+    merge(#{ env: #{ RUSH_ENV: "production" }, build: "sh deploy/build.sh" }, cfg)
+}
 fn phoenix(cfg) {
     merge(#{ env: #{ MIX_ENV: "prod" },
         build: "mix deps.get --only prod && mix compile && mix assets.deploy && mix release" }, cfg)

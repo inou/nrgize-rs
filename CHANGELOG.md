@@ -8,6 +8,14 @@ The full release notes for each tag live in [`docs/releases/`](docs/releases/).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-21
+
+See the [Onrush release notes](docs/releases/v0.6.1.md).
+
+### Added
+
+- Deploy [Onrush containers](docs/examples.md#onrush-in-containers) with `nrg init --template onrush` or use [`recipes::onrush`](docs/directory-releases.md#onrush-with-systemd) for directory releases.
+
 ### Documentation
 
 - Compare deployment modes, preview a production rollout and [recover interrupted deployments](docs/recovery.md). Clarify per-host rollback, resumable batches and when final verification ends.
@@ -298,7 +306,8 @@ release was published, see 0.1.3). See [v0.1.2 notes](docs/releases/v0.1.2.md).
 - Secrets and remote builds use private temporary files; decrypted files are published only
   after authentication succeeds; replay and compensation redaction improved.
 
-[Unreleased]: https://github.com/inou/nrgize-rs/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/inou/nrgize-rs/compare/v0.6.1...HEAD
+[0.6.1]: https://github.com/inou/nrgize-rs/compare/v0.6.0...v0.6.1
 [0.6.0]: https://github.com/inou/nrgize-rs/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/inou/nrgize-rs/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/inou/nrgize-rs/compare/v0.4.0...v0.4.1

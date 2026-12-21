@@ -20,8 +20,9 @@ Ready-made starting points for common apps and tasks. Copy one, change the names
 | `nextjs` | A Next.js container (Postgres only if `DATABASE_URL` is set) | 3000 | `/api/health` | `std/recipe` |
 | `phoenix` | A Phoenix container, with Postgres | 4000 | `/health` | `std/recipe` |
 | `laravel` | A Laravel container, with MySQL and Redis | 8000 (HTTP) | `/up` | `std/recipe` |
+| `onrush` | [Onrush with persistent SQLite on one host](#onrush-in-containers) | 4321 | `/health` | `std/recipe` |
 
-Before deploying, replace the hosts, image repository and domain. The examples below use `10.0.0.3` for the database server’s private interface. Replace it with an address on that server that only the intended clients can reach. The web containers need database and Redis addresses reachable from their own network. An SSH alias on your laptop may resolve differently there. Restrict access to the [published ports](https://docs.docker.com/engine/network/port-publishing/).
+Before deploying, replace the hosts, image repository and domain. The database accessory examples use `10.0.0.3` for the database server’s private interface. Replace it with an address on that server that only the intended clients can reach. The web containers need database and Redis addresses reachable from their own network. An SSH alias on your laptop may resolve differently there. Restrict access to the [published ports](https://docs.docker.com/engine/network/port-publishing/).
 
 If your installed template uses a bare port such as `"5432": "5432"`, add the private address as shown below. Set `domain` to your public hostname for Caddy to request a certificate.
 
@@ -202,9 +203,37 @@ The other container templates differ in these ways:
 - Django: port 8000, health path `/health/`. Secrets: `REGISTRY_PASSWORD`, `DATABASE_URL`, `DJANGO_SECRET_KEY`, `DB_PASSWORD`. Run `collectstatic` in the image build or write to shared storage. Files written only to a migration container disappear when it exits.
 - Next.js: port 3000, health path `/api/health`. The only secret is `REGISTRY_PASSWORD`. If the `DATABASE_URL` environment variable is set, the template also starts a Postgres accessory (and needs `DB_PASSWORD`). The Prisma `pre_deploy` line is commented out; turn it on if you use Prisma.
 - Phoenix: port 4000, health path `/health`. Secrets: `REGISTRY_PASSWORD`, `DATABASE_URL`, `SECRET_KEY_BASE`, `DB_PASSWORD`. `pre_deploy` is `bin/migrate`. It has no Redis accessory.
+- [Onrush](#onrush-in-containers) checks `/health` on port 4321 and uses `REGISTRY_PASSWORD` and `SECRET_KEY_BASE`. It keeps SQLite on one host.
 - Laravel: port 8000, health path `/up`. Secrets: `REGISTRY_PASSWORD`, `APP_KEY`, `DATABASE_URL`, `DB_PASSWORD`, `DB_ROOT_PASSWORD`. The database is MySQL. Use an HTTP server such as Octane for the health check. PHP-FPM alone speaks FastCGI. Build caches in the web container with its runtime environment, since the migration container is temporary.
 
 Check the environment variables your app reads before deploying. For Django, set `ALLOWED_HOSTS = os.environ["ALLOWED_HOSTS"].split(",")` in your production settings after importing `os`. Supply the app domain and `localhost` for the health check. For [Laravel's default database configuration](https://github.com/laravel/laravel/blob/12.x/config/database.php), set `DB_CONNECTION` to `mysql` and pass the `DATABASE_URL` secret as `DB_URL`. If you generated either starter with 0.4.0, update its `envs` map accordingly.
+
+## Onrush in containers
+
+Use this starter from the root of an app created with `rush new`. It uses the generated Dockerfile. For a service running directly on the host, see [Onrush with systemd](directory-releases.md#onrush-with-systemd). Both options require [nrg 0.6.1](releases/v0.6.1.md) or newer.
+
+```sh
+nrg init --template onrush
+```
+
+1. Build the app once if needed and commit `Cargo.lock`. The Dockerfile uses a locked release build. Add `.nrg-key` to `.gitignore` before creating secrets. Add both `.nrg-key` and `.energize/` to `.dockerignore` to keep them out of the build context.
+2. In `Energize.rhai`, replace `SERVICE`, `DOMAIN`, `image_repo` and `web_hosts`. Use a bare domain such as `shop.example.com`. The starter derives the public origin `RUSH_HOST=https://shop.example.com` from it. Follow the [host setup guide](deploy.md#before-the-first-deploy).
+3. Set `REGISTRY_USER` and supply [secrets](secrets.md) named `REGISTRY_PASSWORD` and `SECRET_KEY_BASE`. Reuse an existing app’s signing key. For a new app, after `nrg secrets init`, run `rush gen secret | nrg secrets encrypt SECRET_KEY_BASE` once.
+
+Choose a unique image tag. Preview the plan before running the live command.
+
+```sh
+export DEPLOY_TAG=v42
+nrg exec --dry-run
+nrg exec
+nrg status myapp --check
+```
+
+Use your service name in the last command. The container runs with `RUSH_ENV=production` and listens on `0.0.0.0:4321` inside the container. nrg publishes a loopback port on the host and waits for HTTP 200 on `/health` before switching Caddy.
+
+**SQLite** uses `sqlite:/data/myapp.db` on the named volume `myapp-data`. Both names follow `SERVICE`. Keep the service name and host stable. Moving to a different host or changing the volume name can start an empty database. Back up existing data and keep schema changes compatible with overlapping old and new processes. A container rollback leaves the database in place.
+
+**PostgreSQL** requires an image built with PostgreSQL support and a database reachable from the container. Remove the SQLite volume and set the application’s `"DATABASE_URL"` entry to `secret("DATABASE_URL")`. For managed migrations, include the migration files in the runtime image. With the generated app entrypoint, `pre_deploy: "db migrate"` runs the [migration](deploy.md#database-migrations) once against PostgreSQL. The temporary migration container does not mount the SQLite volume.
 
 ## Small recipes
 

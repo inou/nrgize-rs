@@ -1,9 +1,7 @@
-// recipe.rhai — one shared "standard deploy" recipe so the framework examples don't copy-paste
-// the same registry-login + accessories + deploy flow five times (issue #22). Each example now
-// supplies only the ~6 values that actually differ (port, health_path, envs, pre_deploy, the
-// accessory list) and calls standard_deploy(cfg). Fixing the migration pattern or any shared bug
-// happens HERE, once, instead of in five places.
-//
+// recipe.rhai — shared registry login, accessories and deployment flow (issue #22).
+// Framework starters pass their own port, health path, environment and optional
+// migration command and accessories to standard_deploy(cfg).
+
 // Usage (from an example Energize.rhai):
 //   import "std/recipe" as recipe;
 //   recipe::standard_deploy(#{
