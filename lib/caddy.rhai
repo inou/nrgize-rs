@@ -332,7 +332,7 @@ private fn enforce_https_listener(host) {
 // whatever image is ALREADY cached locally, so a host with an OLDER cached copy would
 // silently keep serving from it, never getting the version the caller asked for.
 private fn pull_image(host, image) {
-    let pr = ssh_exec(host, rt::container_cmd() + " pull " + sh_quote(image));
+    let pr = ssh_exec(host, host_runtime(host) + " pull " + sh_quote(image));
     if !pr.ok {
         throw "Failed to pull " + image + " on " + host + ":\n" + pr.stderr;
     }
@@ -340,7 +340,7 @@ private fn pull_image(host, image) {
 
 // remove_stale(host, name) — remove any stopped container called `name`.
 private fn remove_stale(host, name) {
-    let rm_cmd = rt::container_cmd() + " rm -f " + name + " 2>/dev/null || true";
+    let rm_cmd = host_runtime(host) + " rm -f " + name + " 2>/dev/null || true";
     ssh_exec(host, rm_cmd);
 }
 
@@ -350,7 +350,7 @@ private fn remove_stale(host, name) {
 // "" for the image's default entrypoint. Throws "Failed to start <label> on <host>" on failure.
 private fn run_container(host, name, image, label, extra_args, command) {
     let parts = [
-        rt::container_cmd() + " run -d",
+        host_runtime(host) + " run -d",
         "--name " + name,
         rt::runtime_run_flags(),
         "--network host",
@@ -370,7 +370,7 @@ private fn run_container(host, name, image, label, extra_args, command) {
 
 // stop_container(host, name) — stop and remove the container called `name`.
 private fn stop_container(host, name) {
-    let _cmd = rt::container_cmd();
+    let _cmd = host_runtime(host);
     let stop_cmd = _cmd + " stop " + name + " 2>/dev/null || true";
     ssh_exec(host, stop_cmd);
     let rm_cmd = _cmd + " rm " + name + " 2>/dev/null || true";

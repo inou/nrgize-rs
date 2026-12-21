@@ -173,11 +173,7 @@ A file that does not parse is not ignored. `nrg` stops, so it cannot silently fo
 Error: CORRUPT state file .../.energize/state.json (key must be a string at line 1 column 2). Refusing to run to avoid losing deploy history — inspect or restore it. A backup from the previous write may exist at .../.energize/state.json.bak. Once fixed, re-run.
 ```
 
-To recover, look at the file. If it is damaged, copy the backup over it and run again:
-
-```sh
-cp .energize/state.json.bak .energize/state.json
-```
+Run `nrg restore` to validate the previous write. Pause deployments before using [`nrg restore --apply`](cli.md#nrg-restore) to restore all destinations. Protect the pre-restore file and check live traffic in every destination before deploying again. Restoring a backup taken before an interrupted switch can remove evidence of that switch from the primary file.
 
 An unsupported file format stops the run. Upgrade all controllers together. Older writers can change the compatibility keys without advancing per-host history. Before the first upgrade, confirm the fleet agrees with the recorded current and previous images. Older state cannot reconstruct earlier host differences.
 

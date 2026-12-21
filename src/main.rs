@@ -29,6 +29,7 @@ fn main() {
     }
 
     let audit_command = match &cli.command {
+        Commands::Restore(a) if a.apply => Some("restore"),
         Commands::Remove(_) => Some("remove"),
         Commands::Reconcile(a) if a.apply => Some("reconcile"),
         Commands::Lock(_) => Some("lock"),
@@ -49,6 +50,8 @@ fn main() {
         );
     }
     let exit_code = match cli.command {
+        Commands::Dashboard(args) => cli::dashboard::execute(&args),
+        Commands::Restore(args) => cli::restore::execute(&args),
         Commands::Reconcile(args) => cli::reconcile::execute(&args),
         Commands::History(args) => cli::history::execute(&args),
         Commands::Validate(args) => cli::validate::execute(&args),

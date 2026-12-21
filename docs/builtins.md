@@ -503,6 +503,10 @@ These functions support `std/deploy`. Treat the returned configuration as sensit
 | --- | --- |
 | `secret_name(value)` | Name of a tagged secret for a replayable reference. |
 | `pinned_image(image, pull_output)` | Repository and SHA-256 manifest digest from a successful Docker pull. Throws if the digest is absent or invalid. |
+| `host_runtime(host)` | Remote executable for this host in the current run. |
+| `recorded_runtimes(service, hosts)` | Map of recorded runtime commands for rollback. |
+| `with_host_runtimes(overrides, body)` | Apply a map of host commands for the duration of a callback and restore the old settings on exit. |
+| `rollout_wave(hosts, image, service, options, worker)` | Internal deployment helper. Joins 1–32 host workers inside the active transaction before returning their results in host order or propagating failure. |
 | `release_history(service)` | JSON history in this destination, including private configuration. |
 | `release_previous(service, host)` | Previous image and version for one host, or an empty map. |
 | `runtime_container_absent(code, message)` | True for an explicit missing container from the runtime. |

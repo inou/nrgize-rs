@@ -95,15 +95,16 @@ If you skip `nrg setup` and Docker is already there, `deploy()` still boots Cadd
 1. Take the deploy lock on every host.
 2. Build the image on your machine (skip with `skip_build`).
 3. Push it to the registry (skip with `skip_push`).
-4. Pull it on all hosts at once.
+4. Pull it on each host. Hosts using the same runtime pull in parallel.
 5. Run your `pre_deploy` command, if you set one. See [Database migrations](#database-migrations). If a later step fails, `pre_deploy_undo` runs after the unwinding below, when every host was restored.
 6. Make sure Caddy is running on every host.
-7. Then, one host at a time:
+7. Switch hosts within each batch. By default, these steps run on one host at a time.
    - Start the new container on a free port on `127.0.0.1`.
    - Poll `health_path` until it answers `200`.
    - Switch Caddy to the new container.
    - Leave the old container running.
-8. When every host has passed, save the new version in `.energize/state.json`. Then, on each host, rename the new container to `shop-web`, stop and remove the old one, and release the lock.
+8. Run any configured batch check and [metric checks](#metric-checks) after each batch, including the last.
+9. When every batch has passed, save the new version in `.energize/state.json`. Then, on each host, rename the new container to `shop-web`, stop and remove the old one, and release the lock.
 
 Here is one host:
 
@@ -124,7 +125,7 @@ sequenceDiagram
     N->>D: stop and remove old container
 ```
 
-Hosts are rolled one at a time, in the order you list them. During the roll, hosts that have switched serve the new version and the rest still serve the old one.
+By default hosts roll one at a time in the order you list them. You can enable bounded concurrency inside each batch. During the roll, hosts that have switched serve the new version and the rest still serve the old one.
 
 ## When something fails
 
@@ -188,7 +189,11 @@ Put these in the map you pass as the fourth argument to `deploy()`. Every key is
 | `history_limit` | `10` | Number of recent snapshots to retain, minimum 2. Current and previous snapshots of recorded hosts also survive. |
 | `pin_digest` | `false` | Pull the tag on the first host, read Docker’s manifest digest and use that digest for the whole fleet, migration and future rollback. An unsupported pull format stops deployment. Dry runs use a placeholder. |
 | `canary` | `0` | Number of hosts in the first batch, in the order supplied. |
-| `batch_size` | fleet size | Maximum hosts per subsequent batch. Hosts still switch sequentially. |
+| `batch_size` | fleet size | Maximum hosts per subsequent batch. |
+| `parallelism` | `1` | Maximum concurrent host switches in a batch, from 1 through 32. |
+| `runtimes` | empty map | Override the remote runtime by SSH alias, for example `#{ web2: "podman" }`. Supports Docker, Podman and nerdctl. |
+| `metric` | none | Sample a number on each switched host. See [Metric checks](#metric-checks). |
+| `notify_webhook` | none | A webhook URL supplied as a `Secret` for deploy and rollback events. |
 | `batch_pause` | `0` | Seconds to wait between successful batches. |
 | `batch_check` | none | Trusted shell command run on every host in each completed batch. Failure unwinds the whole rollout. |
 | `keep_images` | unset | Keep only the newest N other tags of the image on each host. The current and previous tags are always kept. |
@@ -213,6 +218,35 @@ The version is the image tag: `ghcr.io/acme/shop:v1` is version `v1`. An image w
 `pre_deploy`, `pre_deploy_version`, `pre_deploy_undo`, `pre_deploy_cmd` and `post_deploy_cmd` are run exactly as you write them. Never build them from input you do not trust.
 
 By default the container's port is published on `127.0.0.1` only, so people reach your app through Caddy and not directly.
+
+## Metric checks
+
+This example starts with one canary. If its error rate stays at or below two percent, the next two hosts can switch together.
+
+```rhai
+import "std/deploy" as deploy;
+
+fn ship(tag) {
+    deploy::deploy(["web1", "web2", "web3"], "ghcr.io/acme/shop:" + tag, "shop", #{
+        skip_build: true, skip_push: true,
+        canary: 1, batch_size: 2, parallelism: 2,
+        runtimes: #{web2: "podman"},
+        metric: #{
+            command: "curl -fsS --max-time 5 http://127.0.0.1:9100/shop_error_rate",
+            min: 0, max: 0.02, samples: 3, interval: 5
+        },
+        notify_webhook: secret("SHOP_WEBHOOK")
+    });
+}
+```
+
+Each wave finishes before the next wave starts. A failed worker stops later waves. All workers finish before the fleet begins undoing its changes. Batch checks run after switching the whole batch, including the last batch. Metric sampling follows `batch_check` and precedes `batch_pause`. The old containers stay available until every batch passes.
+
+Choose a trusted SSH command that prints a single finite number for the newly routed application. Supply at least one inclusive threshold, `min` or `max`. The default is one sample and no wait. Set `samples` to 1–100 and `interval` to a nonnegative number of seconds between rounds. An unavailable command, invalid reading or breached threshold initiates the same fleet unwind as a failed health check. Automatic migration undo still needs its separate configuration. Dry runs plan the command without sampling. Monitoring ends at commit. Successful readings appear in history, so use non-sensitive metrics.
+
+The `runtimes` map uses the exact host names passed to the deploy. Unlisted hosts use the selected default. Continue supplying the same map for forward deploys. The CLI uses the recorded runtime for each host on rollback, reconciliation, status, logs, app exec and removal. A rollback uses the runtime currently managing each host’s active container. It defaults to a sequential rollout and does not replay the previous release’s metric command.
+
+For notifications, supply `notify_webhook` or set `NRG_SECRET_DEPLOY_WEBHOOK` in the environment. The environment also covers CLI rollbacks. The webhook receives one JSON POST after a deploy or rollback with `operation`, `status`, `service`, `image`, `hosts` and `destination`. Delivery is best effort. A failure to notify leaves the deployment result unchanged. Interrupts and process termination can prevent delivery. A dry run records a redacted plan only.
 
 ## Database migrations
 

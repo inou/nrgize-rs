@@ -9,7 +9,10 @@ impl Project {
         let p = Self(tempfile::tempdir().unwrap());
         p.write("Energize.rhai", script);
         p.write("ssh",r#"#!/bin/sh
-for cmd do :; done
+host=""
+cmd=""
+for arg do host=$cmd; cmd=$arg; done
+echo "$host $cmd" >> trace
 echo "$cmd" >> calls
 case "$cmd" in
   *"docker pull 'app:v1'"*) echo "Digest: sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ;;
@@ -25,6 +28,17 @@ case "$cmd" in
   *"mktemp -d"*) echo /tmp/envtest ;;
   *"envtest"*) cat >> payload ;;
   *"caddy.json"*) cat >/dev/null ;;
+  "rendezvous")
+    touch "ready-$host"
+    for i in $(seq 1 50); do
+      if test -f ready-web1 && test -f ready-web2; then exit 0; fi
+      sleep 0.05
+    done
+    exit 12 ;;
+  "race")
+    if test "$host" = web1; then sleep 0.1; exit 11; fi
+    sleep 0.3 ;;
+  "measure") cat "reading-$host" || exit 1 ;;
   *"canary-fail"*) exit 13 ;;
 esac
 exit 0
@@ -384,4 +398,319 @@ fn invalid_recipe_never_starts_an_accessory() {
         .failure()
         .stderr(predicates::str::contains("cfg.pre_deploy_undo"));
     assert!(!p.0.path().join("calls").exists());
+}
+
+const PARALLEL: &str = r#"import "std/deploy" as d;
+    fn ship(tag) {
+        d::deploy(["web1","web2","web3"],"app:"+tag,"app",#{
+            runtimes:#{web2:"podman"},skip_build:true,skip_push:true,parallelism:2,batch_size:2,
+            metric:#{command:"measure",min:0,max:0.1,samples:2},pre_deploy_cmd:"rendezvous"
+        });
+    }"#;
+
+#[test]
+fn parallel_metric_failure_unwinds_all_started_hosts_and_stops_next_batch() {
+    let p = Project::new(PARALLEL);
+    p.write("reading-web1", "0.05");
+    p.write("reading-web2", "0.5");
+    p.cmd(&["run", "ship", "bad"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "Metric outside allowed range on web2",
+        ));
+    let trace = p.read("trace");
+    assert!(trace.contains("web1 docker rm -f 'app-web-bad-"));
+    assert!(trace.contains("web2 podman rm -f 'app-web-bad-"));
+    assert!(!trace.contains("web3 rendezvous"));
+    assert!(p.state()["app.history"].is_null());
+    for h in ["web1", "web2"] {
+        assert!(p.state()[format!("app.transition.{h}")].is_null());
+    }
+}
+
+#[test]
+fn mixed_runtimes_survive_commit_and_rollback() {
+    let p = Project::new(PARALLEL);
+    for h in ["web1", "web2", "web3"] {
+        p.write(&format!("reading-{h}"), "0.05");
+    }
+    for v in ["v1", "v2"] {
+        p.cmd(&["run", "ship", v]).assert().success();
+    }
+    p.write("trace", "");
+    p.cmd(&["rollback", "app"]).assert().success();
+    p.cmd(&["logs", "app"]).assert().success();
+    p.cmd(&["app", "exec", "app", "--host", "web2", "--", "ls"])
+        .assert()
+        .success();
+    p.cmd(&["status", "app"]).assert().success();
+    p.cmd(&["remove", "app", "--yes"]).assert().success();
+    let trace = p.read("trace");
+    for action in ["pull 'app:v1'", "run -d", "logs", "rm -f 'app-web'"] {
+        assert!(trace.contains(&format!("web2 podman {action}")), "{trace}");
+        assert!(trace.contains(&format!("web1 docker {action}")), "{trace}");
+    }
+    assert!(trace.contains("web2 podman exec"));
+    assert!(trace.contains("web2 'podman' inspect"));
+    let o = p.cmd(&["history", "app", "--json"]).output().unwrap();
+    let rows: Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(rows[0]["operation"], "rollback");
+    assert_eq!(rows[1]["metrics"]["web2"], json!([0.05, 0.05]));
+    assert_eq!(rows[0]["runtimes"]["web2"], "podman");
+    assert_eq!(rows[0]["targets"]["web2"], "localhost:13000");
+}
+
+#[test]
+fn verify_and_restore_corrupt_primary_without_rotating_the_backup() {
+    let p = Project::new("");
+    p.seed(false);
+    let legacy = p.read(".energize/state.json");
+    p.write(".energize/state.json.bak", &legacy);
+    p.write(".energize/state.json", "torn");
+    p.cmd(&["restore"]).assert().success();
+    p.cmd(&["restore", "--apply", "--dest", "stage"])
+        .assert()
+        .failure();
+    assert_eq!(p.read(".energize/state.json"), "torn");
+    p.cmd(&["restore", "--apply"]).assert().success();
+    assert_eq!(p.read(".energize/state.json.bak"), legacy);
+    assert_eq!(p.state()["app.image"], "app:v2");
+    let recovered = fs::read_dir(p.0.path().join(".energize"))
+        .unwrap()
+        .flatten()
+        .find(|f| {
+            f.file_name()
+                .to_string_lossy()
+                .starts_with("state.json.pre-restore-")
+        })
+        .unwrap();
+    assert_eq!(fs::read_to_string(recovered.path()).unwrap(), "torn");
+    assert_eq!(
+        recovered.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    p.cmd(&["rollback", "app"]).assert().success();
+    assert_eq!(p.state()["app.image"], "app:v1");
+    assert!(p.state()["app.history"].is_string());
+    let saved = p.read(".energize/state.json");
+    for invalid in [
+        "broken",
+        r#"{"version":999,"data":{}}"#,
+        r#"{"version":1,"data":{"app.version":"v1","app.history":"{"}}"#,
+    ] {
+        p.write(".energize/state.json.bak", invalid);
+        p.cmd(&["restore", "--apply"]).assert().failure();
+        assert_eq!(p.read(".energize/state.json"), saved);
+    }
+}
+
+#[test]
+fn encrypted_shared_backup_restores_every_destination() {
+    if std::process::Command::new("age-keygen")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let p = Project::new(
+        r#"state_set("app.version","hidden-version");state_set("app.image","hidden-image");"#,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    p.cmd(&["secrets", "init"]).assert().success();
+    for dest in ["default", "stage", "stage"] {
+        p.cmd(&["exec", "--dest", dest])
+            .env("NRG_STATE_DIR", dir.path())
+            .env("NRG_STATE_ENCRYPT", "1")
+            .assert()
+            .success();
+    }
+    fs::write(dir.path().join("state.json"), "ENC[damaged]").unwrap();
+    p.cmd(&["restore", "--apply"])
+        .env("NRG_STATE_DIR", dir.path())
+        .assert()
+        .success();
+    for dest in ["default", "stage"] {
+        p.cmd(&["history", "app", "--dest", dest])
+            .env("NRG_STATE_DIR", dir.path())
+            .assert()
+            .success()
+            .stdout(predicates::str::contains("hidden-image"));
+    }
+    for path in ["state.json", "state.json.bak"] {
+        assert!(fs::read_to_string(dir.path().join(path))
+            .unwrap()
+            .starts_with("ENC["));
+    }
+}
+
+#[test]
+fn v050_snapshots_and_dashboard_work_offline() {
+    let p = Project::new("");
+    p.seed(true);
+    let mut data = p.state();
+    data["app.history"]=json!(json!({
+        "entries":[{"id":7,"version":"v2","image":"app:v2","deployed_at":"then","hosts":["web1"],"runtime":"podman","config":"{}","migration":null}],
+        "hosts":{"web1":{"current":7,"previous":null}}
+    }).to_string());
+    p.write(
+        ".energize/state.json",
+        &json!({"version":1,"data":data}).to_string(),
+    );
+    let output = p
+        .cmd(&["dashboard", "app", "--once", "--offline"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    for word in ["web1", "podman", "OFFLINE", "PENDING", "app:v2"] {
+        assert!(text.contains(word), "{text}");
+    }
+    assert!(!p.0.path().join("calls").exists());
+    p.cmd(&["history", "app"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("#7"));
+}
+
+#[test]
+fn validates_options_and_fails_closed_for_invalid_measurements() {
+    for cfg in [
+        "parallelism:0",
+        "parallelism:33",
+        "metric:#{command:\"measure\"}",
+        "metric:#{command:\"measure\", min:2,max:1}",
+        "runtimes:#{web1:\"invalid\"}",
+        "notify_webhook:\"literal\"",
+    ] {
+        let p = Project::new(&format!(
+            r#"import "std/deploy" as d; d::deploy(["web1"],"app:v1","app",#{{{cfg}}});"#
+        ));
+        p.cmd(&["validate"]).assert().failure();
+        assert!(!p.0.path().join("calls").exists());
+    }
+    for reading in ["NaN", "not a number", "inf", ""] {
+        let p = Project::new(
+            r#"import "std/deploy" as d; d::deploy(["web1"],"app:v1","app",#{skip_build:true,skip_push:true,metric:#{command:"measure",max:1}});"#,
+        );
+        p.write("reading-web1", reading);
+        p.cmd(&["exec"])
+            .assert()
+            .failure()
+            .stderr(predicates::str::contains("Invalid metric"));
+        assert!(p.state()["app.history"].is_null());
+    }
+}
+
+#[test]
+fn failure_waits_for_the_slower_worker_before_unwinding() {
+    let p = Project::new(
+        r#"import "std/deploy" as d; d::deploy(["web1","web2","web3"],"app:v1","app",#{
+        skip_build:true,skip_push:true,parallelism:2,pre_deploy_cmd:"race",
+        pre_deploy:"migrate",pre_deploy_undo:"undo"
+    });"#,
+    );
+    p.cmd(&["exec"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "Pre-deploy command failed on web1",
+        ));
+    let trace = p.read("trace");
+    let start = trace
+        .find("web2 docker run -d --restart unless-stopped --name 'app-web-")
+        .unwrap();
+    let rm = trace.find("web2 docker rm -f 'app-web-").unwrap();
+    let undo = trace.find("web1 docker run --rm 'app:v1' undo").unwrap();
+    assert!(start < rm && rm < undo, "{trace}");
+    assert!(!trace.contains("web3 race"));
+    assert!(p.state()["app.transition.web2"].is_null());
+}
+
+#[test]
+fn webhook_covers_success_and_failure_without_leaking_secret_or_breaking_deploy() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpListener,
+        time::Duration,
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://{}/private-hook", listener.local_addr().unwrap());
+    let p = Project::new(
+        r#"import "std/deploy" as d;
+    fn ship(tag) {
+        d::deploy(["web1"],"app:"+tag,"app",#{skip_build:true,skip_push:true,
+            notify_webhook:secret("HOOK"),envs:#{KEY:secret("KEY")},batch_check:if tag=="bad" {"canary-fail"} else {""}});
+    }"#,
+    );
+    let command = |args: &[&str]| {
+        let mut c = p.cmd(args);
+        c.env("NRG_SECRET_HOOK", &url)
+            .env("NRG_SECRET_KEY", "sensitive-value");
+        c
+    };
+    let plan = command(&["run", "ship", "good", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&plan.stdout);
+    assert!(
+        plan.status.success() && text.contains("POST ***") && !text.contains("private-hook"),
+        "{text}"
+    );
+    assert!(listener.accept().is_err());
+    for (tag, status) in [("good", "succeeded"), ("bad", "failed")] {
+        let read = std::thread::spawn({
+            let listener = listener.try_clone().unwrap();
+            move || {
+                let stream = (0..500)
+                    .find_map(|_| match listener.accept() {
+                        Ok((socket, _)) => Some(socket),
+                        Err(_) => {
+                            std::thread::sleep(Duration::from_millis(20));
+                            None
+                        }
+                    })
+                    .expect("webhook missing");
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream);
+                let mut len = 0;
+                loop {
+                    let mut line = String::new();
+                    assert!(reader.read_line(&mut line).unwrap() > 0);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(size) = line.to_lowercase().strip_prefix("content-length:") {
+                        len = size.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                reader.read_exact(&mut body).unwrap();
+                reader
+                    .get_mut()
+                    .write_all(b"HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+                serde_json::from_slice::<Value>(&body).unwrap()
+            }
+        });
+        let result = command(&["run", "ship", tag]).output().unwrap();
+        assert_eq!(
+            result.status.success(),
+            tag == "good",
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let body = read.join().unwrap();
+        assert_eq!(body["operation"], "deploy");
+        assert_eq!(body["status"], status);
+        assert!(!body.to_string().contains("sensitive-value"));
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("private-hook"));
+    }
+    assert!(!p.read(".energize/state.json").contains("private-hook"));
 }

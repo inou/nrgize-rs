@@ -15,6 +15,16 @@ pub struct Release {
     pub runtime: String,
     pub config: String,
     #[serde(default)]
+    pub runtimes: BTreeMap<String, String>,
+    #[serde(default)]
+    pub targets: BTreeMap<String, String>,
+    #[serde(default)]
+    pub metrics: BTreeMap<String, Vec<f64>>,
+    #[serde(default)]
+    pub rollback: bool,
+    #[serde(default)]
+    pub parallelism: Option<u32>,
+    #[serde(default)]
     pub migration: Option<String>,
 }
 #[derive(Default, Serialize, Deserialize)]
@@ -27,12 +37,68 @@ pub struct History {
     pub entries: Vec<Release>,
     pub hosts: BTreeMap<String, Host>,
 }
+pub fn valid_runtime(cmd: &str) -> bool {
+    matches!(cmd, "docker" | "podman" | "nerdctl")
+}
+
+fn fallback_runtime(store: &StateStore, service: &str) -> Result<String, String> {
+    let cmd = store
+        .get(&format!("{service}.runtime.cmd"))
+        .or_else(|| store.get("nrg.runtime.cmd"))
+        .unwrap_or_else(|| "docker".into());
+    // Legacy integrations can use a single custom executable. Keep it
+    // shell-safe for the administrative commands that interpolate it.
+    if cmd.is_empty()
+        || cmd.starts_with('-')
+        || !cmd
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-./".contains(&b))
+    {
+        return Err("invalid persisted container runtime".into());
+    }
+    Ok(cmd)
+}
+
+impl Release {
+    pub fn runtime_for(&self, host: &str) -> &str {
+        self.runtimes.get(host).unwrap_or(&self.runtime)
+    }
+}
+
 impl History {
+    pub fn runtime_for(
+        &self,
+        store: &StateStore,
+        service: &str,
+        host: &str,
+    ) -> Result<String, String> {
+        if let Some(release) = self.hosts.get(host).and_then(|h| self.find(h.current)) {
+            return Ok(release.runtime_for(host).to_owned());
+        }
+        // A first deployment can stop before it publishes a release.
+        if let Some(raw) = store.get(&format!("{service}.transition.{host}")) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(cmd) = value["runtime"].as_str() {
+                    if !valid_runtime(cmd) {
+                        return Err("invalid transition runtime".into());
+                    }
+                    return Ok(cmd.to_owned());
+                }
+            }
+        }
+        fallback_runtime(store, service)
+    }
+
     pub fn load(store: &StateStore, service: &str) -> Result<Self, String> {
         let get = |field: &str| store.get(&format!("{service}.{field}"));
         if let Some(raw) = get("history") {
             let h: Self = serde_json::from_str(&raw)
                 .map_err(|_| format!("Invalid release history for {service}"))?;
+            if h.entries.iter().any(|r| {
+                !valid_runtime(&r.runtime) || r.runtimes.values().any(|c| !valid_runtime(c))
+            }) {
+                return Err("invalid persisted container runtime".into());
+            }
             if h.entries.windows(2).any(|p| p[0].id >= p[1].id)
                 || h.hosts.values().any(|host| {
                     h.find(host.current).is_none()
@@ -64,7 +130,21 @@ impl History {
                     config: get(config)
                         .or_else(|| get("config"))
                         .unwrap_or_else(|| "{}".into()),
-                    runtime: get("runtime.cmd").unwrap_or_else(|| "docker".into()),
+                    runtime: fallback_runtime(store, service)?,
+                    runtimes: BTreeMap::new(),
+                    targets: if current {
+                        hosts
+                            .iter()
+                            .filter_map(|host| {
+                                get(&format!("target.{host}")).map(|v| (host.clone(), v))
+                            })
+                            .collect()
+                    } else {
+                        BTreeMap::new()
+                    },
+                    metrics: BTreeMap::new(),
+                    rollback: false,
+                    parallelism: None,
                     hosts: hosts.clone(),
                     deployed_at: if current { get("deployed_at") } else { None }
                         .unwrap_or_default(),
@@ -197,6 +277,21 @@ impl History {
 
 pub fn register(engine: &mut Engine, ctx: SharedCtx) {
     engine.register_fn("pinned_image", pinned_image);
+    let c = ctx.clone();
+    engine.register_fn(
+        "recorded_runtimes",
+        move |service: &str, hosts: rhai::Array| -> Result<Map, Box<EvalAltResult>> {
+            let store = c.state.lock().unwrap();
+            let history = History::load(&store, service)?;
+            let mut map = Map::new();
+            for host in hosts {
+                let host = host.into_string().map_err(|_| "invalid host")?;
+                let runtime = history.runtime_for(&store, service, &host)?;
+                map.insert(host.into(), runtime.into());
+            }
+            Ok(map)
+        },
+    );
     let c = ctx.clone();
     engine.register_fn(
         "release_history",

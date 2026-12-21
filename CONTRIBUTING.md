@@ -33,6 +33,10 @@ cargo audit
 required external tool like Docker or `age` isn't available, to keep CI from silently losing
 coverage. If you're touching `scripts/install.sh`, also run `shellcheck -s sh scripts/install.sh`.
 
+## Local fleet test
+
+For changes to traffic switching or recovery, run `python3 tests/fleet_e2e.py` after `cargo build --locked` on an isolated Linux test machine. Use a private checkout with Docker, a static BusyBox including httpd, Caddy, OpenSSH client and server, netcat, curl and Python 3. Run as a user able to launch sshd in inetd mode and manage disposable local containers. The test uses private pipes for SSH, loopback HTTP listeners, two independently configured Caddy instances and a shared Docker daemon. Its adapter isolates container names and ports, uses local images and shortens the stop timeout. It checks both HTTP responses after a failed metric gate, a cleanup interruption, reconciliation and rollback.
+
 ## Tests
 
 - New behavior needs a new test — this codebase leans heavily on `assert_cmd` integration

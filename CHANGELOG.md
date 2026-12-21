@@ -8,6 +8,12 @@ The full release notes for each tag live in [`docs/releases/`](docs/releases/).
 
 ## [Unreleased]
 
+### Added
+
+- Watch the fleet in a read-only terminal dashboard and verify or restore the most recent state backup.
+- Run bounded parallel host switches, automatically unwind on failed metric checks and send optional deployment notifications.
+- Track each host’s runtime, routed target and metric samples in release history. Administrative commands and rollback now follow per-host runtime choices.
+
 ## [0.5.0] - 2026-12-20
 
 See the [release and upgrade guide](docs/releases/v0.5.0.md).

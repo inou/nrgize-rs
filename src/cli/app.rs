@@ -74,12 +74,15 @@ fn execute_exec(args: &AppExecArgs) -> i32 {
         return 1;
     }
 
-    let container_cmd = store
-        .get(&format!("{}.runtime.cmd", args.service))
-        .or_else(|| store.get("nrg.runtime.cmd"))
-        .unwrap_or_else(|| "docker".to_string());
+    let runtimes = match super::host_runtimes(&store, &args.service, std::slice::from_ref(&host)) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return 1;
+        }
+    };
     let container = format!("{}-web", args.service);
-    let remote_cmd = build_remote_cmd(&container_cmd, &container, &args.cmd, args.interactive);
+    let remote_cmd = build_remote_cmd(&runtimes[0], &container, &args.cmd, args.interactive);
 
     // Display-only: this resolver understands only HostName/User from
     // `~/.ssh/config`, so it's shown here purely as an informational hint of where `host` maps

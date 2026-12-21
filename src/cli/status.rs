@@ -27,23 +27,13 @@ pub struct StatusArgs {
     pub json: bool,
 }
 
-pub fn execute(args: &StatusArgs) -> i32 {
-    let root = match state::find_project_root() {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return 1;
-        }
-    };
-    let store = match StateStore::load(&root).map(|s| s.with_dest(crate::cli::destination())) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("Error: {e}");
-            return 1;
-        }
-    };
-
-    let services = match &args.service {
+pub(super) fn collect(
+    service: &Option<String>,
+    offline: bool,
+) -> Result<(Vec<ServiceReport>, bool), String> {
+    let root = state::find_project_root()?;
+    let store = StateStore::load(&root)?.with_dest(super::destination());
+    let services = match service {
         Some(s) => vec![s.clone()],
         None => {
             let mut services = store.services();
@@ -62,16 +52,10 @@ pub fn execute(args: &StatusArgs) -> i32 {
     let mut reports = Vec::new();
     let mut ok = !services.is_empty();
     for svc in services {
-        let history = match History::load(&store, &svc) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("Error: {e}");
-                return 1;
-            }
-        };
+        let history = History::load(&store, &svc)?;
         let mut hosts = Vec::new();
         for host in status_hosts(&store, &svc) {
-            let report = inspect(&store, &history, &runner, &svc, &host, args.offline);
+            let report = inspect(&store, &history, &runner, &svc, &host, offline)?;
             ok &= report.consistent() && !report.pending;
             hosts.push(report);
         }
@@ -98,6 +82,17 @@ pub fn execute(args: &StatusArgs) -> i32 {
             hosts,
         });
     }
+    Ok((reports, ok))
+}
+
+pub fn execute(args: &StatusArgs) -> i32 {
+    let (reports, ok) = match collect(&args.service, args.offline) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("Error: {}", safe(&e));
+            return 1;
+        }
+    };
     if args.json {
         println!("{}", serde_json::to_string_pretty(&reports).unwrap());
     } else if reports.is_empty() {
@@ -148,18 +143,19 @@ fn safe(value: &str) -> String {
 }
 
 #[derive(serde::Serialize)]
-struct ServiceReport {
-    mixed: bool,
-    service: String,
+pub(super) struct ServiceReport {
+    pub mixed: bool,
+    pub service: String,
     version: Option<String>,
     image: Option<String>,
-    deployed_at: Option<String>,
+    pub deployed_at: Option<String>,
     previous: Option<String>,
-    hosts: Vec<HostReport>,
+    pub hosts: Vec<HostReport>,
 }
 #[derive(serde::Serialize)]
 pub(super) struct HostReport {
-    host: String,
+    pub host: String,
+    pub runtime: String,
     pub target: Option<String>,
     pub probe: ProbeResult,
     pub expected_image: Option<String>,
@@ -224,9 +220,10 @@ impl HostReport {
     pub fn summary(&self) -> String {
         let field = |v: &Option<String>| safe(v.as_deref().unwrap_or("?"));
         let mut s = format!(
-            "target {:<22} [{}] expected {}  previous {}",
+            "target {:<22} [{}] {}  expected {}  previous {}",
             safe(self.target.as_deref().unwrap_or("(unknown)")),
             describe(&self.probe),
+            self.runtime,
             field(&self.expected_image),
             field(&self.previous_image)
         );
@@ -267,13 +264,6 @@ pub(super) fn status_hosts(store: &StateStore, svc: &str) -> Vec<String> {
     hosts
 }
 
-pub(super) fn runtime(store: &StateStore, svc: &str) -> String {
-    store
-        .get(&format!("{svc}.runtime.cmd"))
-        .or_else(|| store.get("nrg.runtime.cmd"))
-        .unwrap_or_else(|| "docker".into())
-}
-
 pub(super) fn inspect(
     store: &StateStore,
     history: &History,
@@ -281,7 +271,7 @@ pub(super) fn inspect(
     svc: &str,
     host: &str,
     offline: bool,
-) -> HostReport {
+) -> Result<HostReport, String> {
     let target = store.get(&format!("{svc}.target.{host}"));
     let pending = store.get(&format!("{svc}.transition.{host}")).is_some();
     let record = history.hosts.get(host);
@@ -294,6 +284,7 @@ pub(super) fn inspect(
         .and_then(|id| history.find(id))
         .map(|r| r.image.clone());
     let mut report = HostReport {
+        runtime: history.runtime_for(store, svc, host)?,
         host: host.into(),
         target,
         pending,
@@ -306,10 +297,10 @@ pub(super) fn inspect(
         drifted: false,
     };
     if offline {
-        return report;
+        return Ok(report);
     }
     (report.probe, report.actual_image, report.ports) =
-        probe_container(runner, host, &runtime(store, svc), &format!("{svc}-web"));
+        probe_container(runner, host, &report.runtime, &format!("{svc}-web"));
     if report.expected_image.is_some() || pending {
         let url = format!(
             "http://localhost:2019/id/{}",
@@ -331,7 +322,7 @@ pub(super) fn inspect(
                 .as_ref()
                 .is_some_and(|t| report.ports.contains(t));
     }
-    report
+    Ok(report)
 }
 
 // Only the unambiguous single-upstream shape generated by std/caddy is verifiable.

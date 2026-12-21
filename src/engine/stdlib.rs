@@ -41,9 +41,9 @@ const EMBEDDED: &[(&str, &str)] = &[
     ("retention", include_str!("../../lib/retention.rhai")),
     ("migration", include_str!("../../lib/migration.rhai")),
     ("accessories", include_str!("../../lib/accessories.rhai")),
+    ("notify", include_str!("../../lib/notify.rhai")),
     ("deploy", DEPLOY),
     ("recipe", include_str!("../../lib/recipe.rhai")),
-    ("notify", include_str!("../../lib/notify.rhai")),
     ("sqlite", include_str!("../../lib/sqlite.rhai")),
     ("bunny", include_str!("../../lib/bunny.rhai")),
 ];

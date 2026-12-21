@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 pub struct TxnState {
     pub comps: Vec<FnPtr>,
     pub depth: usize,
+    pub wave_active: bool,
 }
 
 /// Whether side effects actually execute (Live) or are recorded only (DryRun).

@@ -54,7 +54,7 @@ Under `--dry-run`, functions that change something are only recorded in the plan
 
 ## std/deploy
 
-Rolls a new image out to every host, one host at a time. If a host fails during rollout, nrg tries to restore the previous containers on hosts that already switched. See [recovery limits](safety.md#known-limits). This is the module most scripts need.
+Rolls a new image out to every host. The default is one host at a time. Set `parallelism` to switch more hosts within a batch. If a host or a batch check fails during rollout, nrg tries to restore the previous containers on hosts that already switched. See [recovery limits](safety.md#known-limits). This is the module most scripts need.
 
 ```rhai
 import "std/deploy" as deploy;
@@ -704,6 +704,7 @@ Under `--dry-run`, `create_app` returns an empty map, so `app.id` is `()`. Do no
 
 Use `std/deploy` for the complete lifecycle. These helpers implement individual parts of it and do not take deployment locks themselves.
 
+- `std/notify` provides `deployment(cfg, operation, status, service, image, hosts)` for the [deployment webhook](deploy.md#metric-checks).
 - `std/docker::validate_env_entry(key, value)` checks an entry before writing a container environment file.
 - `std/deploy_config` provides `validate_hosts`, `validate_options` and `prepare_env`. The last returns both a live environment and a snapshot with secret references.
 - `std/retention` provides `extract_version`, `extract_repo` and `protected_tags` for image retention.

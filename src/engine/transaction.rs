@@ -6,7 +6,83 @@ use crate::engine::builtins::exec::dry_run_record;
 use crate::engine::context::SharedCtx;
 use rhai::{Dynamic, Engine, EvalAltResult, FnPtr, NativeCallContext};
 
+// A worker can append compensations, but only the parent may unwind them.
+// Clear the flag even if starting a worker or running its callback fails.
+struct ActiveWave<'a>(&'a SharedCtx);
+
+impl Drop for ActiveWave<'_> {
+    fn drop(&mut self) {
+        self.0.txn.lock().unwrap().wave_active = false;
+    }
+}
+
 pub fn register(engine: &mut Engine, ctx: SharedCtx) {
+    // Each wave shares the enclosing compensation stack. Join *every* worker,
+    // including failed ones, before allowing the parent to start its unwind.
+    let c = ctx.clone();
+    engine.register_fn(
+        "rollout_wave",
+        move |context: NativeCallContext,
+              hosts: rhai::Array,
+              image: String,
+              service: String,
+              options: rhai::Map,
+              worker: FnPtr|
+              -> Result<rhai::Array, Box<EvalAltResult>> {
+            {
+                let mut txn = c.txn.lock().unwrap();
+                if txn.depth == 0 || txn.wave_active || hosts.is_empty() || hosts.len() > 32 {
+                    return Err(
+                        "rollout_wave requires a transaction, no active wave and 1-32 hosts".into(),
+                    );
+                }
+                txn.wave_active = true;
+            }
+            let _active = ActiveWave(&c);
+            let run = |host: Dynamic| {
+                worker.call_within_context::<Dynamic>(
+                    &context,
+                    (host, image.clone(), service.clone(), options.clone()),
+                )
+            };
+            if c.is_dry_run() || hosts.len() == 1 {
+                return hosts.into_iter().map(run).collect();
+            }
+            std::thread::scope(|scope| {
+                let mut workers = Vec::new();
+                let mut failure = None;
+                for host in hosts {
+                    let run = &run;
+                    match std::thread::Builder::new().spawn_scoped(scope, move || run(host)) {
+                        Ok(handle) => workers.push(handle),
+                        Err(e) => {
+                            failure = Some(format!("Cannot start rollout worker: {e}").into());
+                            break;
+                        }
+                    }
+                }
+                let mut results = rhai::Array::new();
+                for handle in workers {
+                    match handle
+                        .join()
+                        .unwrap_or_else(|_| Err("Rollout worker panicked".into()))
+                    {
+                        Ok(value) => results.push(value),
+                        Err(error) => {
+                            failure.get_or_insert(error);
+                        }
+                    }
+                }
+                c.check_interrupt()?;
+                if let Some(e) = failure {
+                    Err(e)
+                } else {
+                    Ok(results)
+                }
+            })
+        },
+    );
+
     // on_rollback(cb) — register a compensation (live) or record it (dry-run, never invoked).
     {
         let ctx = ctx.clone();
@@ -43,6 +119,11 @@ pub fn register(engine: &mut Engine, ctx: SharedCtx) {
                 // Enter: remember our starting point and bump nesting depth.
                 let mark = {
                     let mut t = ctx.txn.lock().unwrap();
+                    if t.wave_active {
+                        return Err(
+                            "Cannot start a nested transaction inside a rollout worker".into()
+                        );
+                    }
                     t.depth += 1;
                     t.comps.len()
                 };
@@ -138,6 +219,30 @@ mod tests {
             ("rollback", None, "register compensation")
         );
         assert!(ctx.txn.lock().unwrap().comps.is_empty());
+    }
+
+    #[test]
+    fn workers_cannot_unwind_another_hosts_compensation_stack() {
+        let ctx = shared(FakeRunner::shared());
+        let (e, log) = engine_with_log(ctx);
+        e.run(
+            r#"
+            try {
+                transaction(|| {
+                    on_rollback(|| log("outer undo"));
+                    rollout_wave(["one","two"], "image", "app", #{}, |h, img, svc, opts| {
+                        transaction(|| log("nested"));
+                    });
+                });
+            } catch (e) {log("caught");}
+            transaction(|| log("next deploy"));
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["outer undo", "caught", "next deploy"]
+        );
     }
 
     #[test]

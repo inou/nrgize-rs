@@ -54,17 +54,19 @@ pub fn execute(args: &LogsArgs) -> i32 {
         return 1;
     }
 
-    let container_cmd = store
-        .get(&format!("{}.runtime.cmd", args.service))
-        .or_else(|| store.get("nrg.runtime.cmd"))
-        .unwrap_or_else(|| "docker".to_string());
+    let runtimes = match super::host_runtimes(&store, &args.service, &hosts) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return 1;
+        }
+    };
     let container = format!("{}-web", args.service);
-    let remote_cmd = build_remote_cmd(&container_cmd, &container, args.follow, args.lines);
 
     let mut any_failed = false;
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
-        for host in &hosts {
+        for (host, runtime) in hosts.iter().zip(&runtimes) {
             // Passed straight through to ssh — no hand-resolution against
             // our own limited config parser, so ssh's own ~/.ssh/config handling applies in full
             // (Port, IdentityFile, ProxyJump, etc.), matching a plain `ssh <alias>`.
@@ -75,7 +77,7 @@ pub fn execute(args: &LogsArgs) -> i32 {
                 any_failed = true;
                 continue;
             }
-            let remote_cmd = remote_cmd.clone();
+            let remote_cmd = build_remote_cmd(runtime, &container, args.follow, args.lines);
             let label = host.clone();
             let target = host.clone();
             handles.push(scope.spawn(move || stream_host(&label, &target, &remote_cmd)));

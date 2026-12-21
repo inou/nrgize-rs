@@ -147,14 +147,17 @@ impl StateStore {
     /// rather than silently resetting deploy history (the old `unwrap_or_default()` bug).
     pub fn load(root: &Path) -> Result<Self, String> {
         validate_state_dir()?;
+        Self::read_path(root, &state_path(root), true)
+    }
+
+    fn read_path(root: &Path, path: &Path, missing_ok: bool) -> Result<Self, String> {
         let encrypted = match std::env::var("NRG_STATE_ENCRYPT") {
             Ok(v) if v == "1" => true,
             Err(std::env::VarError::NotPresent) => false,
             _ => return Err("NRG_STATE_ENCRYPT must be 1 or unset".into()),
         };
-        let path = state_path(root);
-        match fs::read_to_string(&path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(StateStore {
+        match fs::read_to_string(path) {
+            Err(e) if missing_ok && e.kind() == io::ErrorKind::NotFound => Ok(StateStore {
                 root: Some(root.to_path_buf()),
                 persistent: true,
                 encrypted,
@@ -175,7 +178,7 @@ impl StateStore {
                     // best-effort, so advertising a file that may never have been written
                     // (and is at most "one flush ago", not a pre-run snapshot) misleads (#28).
                     let bak = backup_path(root);
-                    let hint = if bak.exists() {
+                    let hint = if missing_ok && bak.exists() {
                         format!(
                             " A backup from the previous write may exist at {}.",
                             bak.display()
@@ -525,32 +528,154 @@ impl StateStore {
                 .map_err(|e| format!("cannot save state backup: {e}"))?;
         }
 
-        // A uniquely-named temp file IN THE SAME DIR (so the rename stays on one filesystem and is
-        // atomic). tempfile creates it 0600.
-        let mut tmp = tempfile::Builder::new()
-            .prefix("state.json.")
-            .suffix(".tmp")
-            .tempfile_in(&dir)
-            .map_err(|e| format!("cannot create temp state file in {}: {e}", dir.display()))?;
-        {
-            use std::io::Write;
-            tmp.write_all(json.as_bytes())
-                .map_err(|e| format!("cannot write temp state file: {e}"))?;
-            tmp.as_file()
-                .sync_all()
-                .map_err(|e| format!("cannot fsync temp state file: {e}"))?;
-        }
-        // persist() does the atomic rename onto `path`, preserving the 0600 perms.
-        tmp.persist(&path)
-            .map_err(|e| format!("cannot publish state file {}: {e}", path.display()))?;
-        // fsync the directory so the rename itself is durable across a hard crash. Unix only;
-        // best-effort.
-        #[cfg(unix)]
-        if let Ok(dirf) = fs::File::open(&dir) {
-            let _ = dirf.sync_all();
-        }
-        Ok(())
+        publish_state(&dir, &path, &json)
     }
+
+    /// Restore the previous write without rotating the damaged primary into the backup.
+    /// The scope spans every destination, exactly like the file and its two locks.
+    pub fn restore(root: &Path, apply: bool) -> Result<String, String> {
+        validate_state_dir()?;
+        let read_backup = || -> Result<Self, String> {
+            let mut store = Self::read_path(root, &backup_path(root), false)?;
+            // Validate typed history in each namespace before publishing.
+            let histories: Vec<_> = store
+                .data
+                .keys()
+                .filter_map(|k| k.strip_suffix(".history").map(str::to_owned))
+                .collect();
+            for key in histories {
+                let (dest, service) = match key.split_once('/') {
+                    Some((d, s)) => (Some(d.to_owned()), s),
+                    None => (None, key.as_str()),
+                };
+                store.dest = dest;
+                if store.get(&format!("{service}.version")).is_some() {
+                    super::releases::History::load(&store, service)?;
+                }
+            }
+            store.dest = None;
+            Ok(store)
+        };
+        let describe = |backup: &Self| {
+            format!(
+                "{} state keys across all destinations, {} pending transitions",
+                backup.data.len(),
+                backup
+                    .data
+                    .keys()
+                    .filter(|k| k.contains(".transition."))
+                    .count()
+            )
+        };
+        if !apply {
+            return Ok(format!(
+                "Backup verified ({})\nPreview only. Use --apply to replace the entire state file.",
+                describe(&read_backup()?)
+            ));
+        }
+        let mut lock = open_lock(root).map_err(|e| e.to_string())?;
+        let _guard = lock
+            .try_write()
+            .map_err(|e| format!("State is locked: {e}"))?;
+        let mut writer = Self::ephemeral();
+        writer.root = Some(root.to_owned());
+        writer.persistent = true;
+        writer.with_write_lock(|_| {
+            let mut backup = read_backup()?;
+            let dir = state_dir(root);
+            let path = state_path(root);
+            let current = match fs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.to_string()),
+            };
+            let mut saved = String::new();
+            if let Some(bytes) = current {
+                let wrapped = bytes.starts_with(b"ENC[");
+                backup.encrypted |= wrapped;
+                // Refuse to overwrite state from a newer writer even if the backup is older.
+                let decoded = if wrapped {
+                    std::str::from_utf8(&bytes).ok().and_then(|v| {
+                        identity()
+                            .and_then(|id| crate::secrets::decrypt_value(v.trim(), &id))
+                            .ok()
+                    })
+                } else {
+                    String::from_utf8(bytes.clone()).ok()
+                };
+                if let Some(raw) =
+                    decoded.and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                {
+                    if raw["version"]
+                        .as_u64()
+                        .is_some_and(|v| v > u64::from(STATE_VERSION))
+                    {
+                        return Err("Cannot overwrite a newer state version".into());
+                    }
+                }
+                let previous = if backup.encrypted && !wrapped {
+                    seal(
+                        std::str::from_utf8(&bytes)
+                            .map_err(|_| "Cannot encrypt a non-UTF-8 recovery copy")?,
+                    )?
+                    .into_bytes()
+                } else {
+                    bytes
+                };
+                let mut temp = tempfile::Builder::new()
+                    .prefix("state.json.pre-restore-")
+                    .tempfile_in(&dir)
+                    .map_err(|e| e.to_string())?;
+                std::io::Write::write_all(&mut temp, &previous).map_err(|e| e.to_string())?;
+                temp.as_file().sync_all().map_err(|e| e.to_string())?;
+                let (_, saved_path) = temp.keep().map_err(|e| e.to_string())?;
+                saved = format!(
+                    "\nPrevious file saved privately at {}",
+                    saved_path.display()
+                );
+            }
+            let json = serde_json::to_string_pretty(&StateFile {
+                version: STATE_VERSION,
+                data: backup.data.clone(),
+            })
+            .map_err(|e| e.to_string())?;
+            let payload = if backup.encrypted { seal(&json)? } else { json };
+            publish_state(&dir, &path, &payload)?;
+            Ok(format!(
+                "Restored {}.{}\nVerify live hosts with nrg status --check before deploying.",
+                describe(&backup),
+                saved
+            ))
+        })
+    }
+}
+
+fn publish_state(dir: &Path, path: &Path, json: &str) -> Result<(), String> {
+    // A uniquely-named temp file IN THE SAME DIR (so the rename stays on one filesystem and is
+    // atomic). tempfile creates it 0600.
+    let mut tmp = tempfile::Builder::new()
+        .prefix("state.json.")
+        .suffix(".tmp")
+        .tempfile_in(dir)
+        .map_err(|e| format!("cannot create temp state file in {}: {e}", dir.display()))?;
+    {
+        use std::io::Write;
+        tmp.write_all(json.as_bytes())
+            .map_err(|e| format!("cannot write temp state file: {e}"))?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| format!("cannot fsync temp state file: {e}"))?;
+    }
+    // persist() does the atomic rename onto `path`, preserving the 0600 perms.
+    tmp.persist(path)
+        .map_err(|e| format!("cannot publish state file {}: {e}", path.display()))?;
+    // fsync the directory so the rename itself is durable across a hard crash. Unix only;
+    // best-effort.
+    #[cfg(unix)]
+    if let Ok(dirf) = fs::File::open(dir) {
+        let _ = dirf.sync_all();
+    }
+    Ok(())
 }
 
 fn identity() -> Result<PathBuf, String> {

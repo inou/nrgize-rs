@@ -118,13 +118,13 @@ fn docker_build(tag, cfg) {
     if is_dry_run() { remote_dir = "/tmp/.nrg-build-ctx-dry-run"; }
     if remote_dir == "" { throw "Remote mktemp returned no directory"; }
     sync_build_context(build_host, context, remote_dir);
-    let subcmd = build_subcmd(rt::container_cmd(), platform);
-    let cmd = "cd " + sh_quote(remote_dir) + " && " + rt::container_cmd() + " " + subcmd + " -t " +
+    let subcmd = build_subcmd(host_runtime(build_host), platform);
+    let cmd = "cd " + sh_quote(remote_dir) + " && " + host_runtime(build_host) + " " + subcmd + " -t " +
         sh_quote(tag) + " -f " + sh_quote(dockerfile) + " " + args + " . ; rc=$?; rm -rf " +
         sh_quote(remote_dir) + "; exit $rc";
     let r = ssh_exec(build_host, cmd);
     if !r.ok {
-        throw rt::container_cmd() + " build on " + build_host + " failed:\n" + r.stderr;
+        throw host_runtime(build_host) + " build on " + build_host + " failed:\n" + r.stderr;
     }
     r
 }
@@ -258,10 +258,10 @@ private fn sync_build_context(host, context, remote_dir) {
 // APPLE CONTAINER: only the `host == ""` (local) branch ever resolves to Apple's `container` tool
 // (via `rt::local_build_cmd()`) — its image operations are namespaced under `image` (`container
 // image push`), unlike the flat `push` docker/podman/nerdctl all share, so the subcommand text
-// itself depends on which binary resolved. The remote branch always uses `rt::container_cmd()`
-// unchanged — a remote `host` is a Linux box, which can never run Apple's macOS-only tool.
+// itself depends on which binary resolved. The remote branch uses `host_runtime(host)`
+// to select the Linux runtime configured for that host.
 fn docker_push(host, tag) {
-    let cmd_name = if host == "" { rt::local_build_cmd() } else { rt::container_cmd() };
+    let cmd_name = if host == "" { rt::local_build_cmd() } else { host_runtime(host) };
     let push_cmd = if cmd_name == "container" { cmd_name + " image push " } else { cmd_name + " push " };
     let r = if host == "" {
         local_exec(push_cmd + sh_quote(tag))
@@ -285,9 +285,9 @@ fn docker_push(tag) {
 
 // docker_pull(host, tag) — pull an image on a remote host.
 fn docker_pull(host, tag) {
-    let r = ssh_exec(host, rt::container_cmd() + " pull " + sh_quote(tag));
+    let r = ssh_exec(host, host_runtime(host) + " pull " + sh_quote(tag));
     if !r.ok {
-        throw rt::container_cmd() + " pull on " + host + " failed:\n" + r.stderr;
+        throw host_runtime(host) + " pull on " + host + " failed:\n" + r.stderr;
     }
     r
 }
@@ -295,13 +295,23 @@ fn docker_pull(host, tag) {
 // docker_pull_all(hosts, tag) — pull an image on all hosts in parallel.
 // Returns the list of ExecResult; throws listing failed hosts.
 fn docker_pull_all(hosts, tag) {
-    let results = ssh_exec_all(hosts, rt::container_cmd() + " pull " + sh_quote(tag));
-    let failed = results.filter(|r| !r.ok);
-    if !failed.is_empty() {
-        let names = failed.map(|r| r.host);
-        throw rt::container_cmd() + " pull failed on: " + join(names, ", ");
+    let groups = #{};
+    for host in hosts {
+        let cmd = host_runtime(host);
+        if !groups.contains(cmd) { groups[cmd] = []; }
+        groups[cmd].push(host);
     }
-    results
+    let by_host = #{};
+    for cmd in groups.keys() {
+        let results = ssh_exec_all(groups[cmd], cmd + " pull " + sh_quote(tag));
+        let failed = results.filter(|r| !r.ok);
+        if !failed.is_empty() {
+            let names = failed.map(|r| r.host);
+            throw cmd + " pull failed on: " + join(names, ", ");
+        }
+        for r in results { by_host[r.host] = r; }
+    }
+    hosts.map(|h| by_host[h])
 }
 
 // ---------------------------------------------------------------------------
@@ -358,7 +368,7 @@ fn docker_run(host, tag, name, cfg) {
     let extra = if cfg.contains("extra") { cfg.extra } else { "" };
 
     let env_dir = "";
-    let parts = [rt::container_cmd() + " run -d " + rt::runtime_run_flags()];
+    let parts = [host_runtime(host) + " run -d " + rt::runtime_run_flags()];
     parts.push("--name " + sh_quote(name));
 
     for hp in ports.keys() {
@@ -430,7 +440,7 @@ fn docker_run_once(host, tag, command, cfg) {
     let envs = if cfg.contains("envs") { cfg.envs } else { #{} };
     let network = if cfg.contains("network") { cfg.network } else { "" };
 
-    let parts = [rt::container_cmd() + " run --rm"];
+    let parts = [host_runtime(host) + " run --rm"];
     let env_dir = "";
     if !envs.keys().is_empty() {
         let lines = [];
@@ -487,7 +497,7 @@ private fn sh_quote_safe_name(s) {
 // docker_stop(host, name, cfg) — stop a running container.  cfg: #{timeout: 30}
 fn docker_stop(host, name, cfg) {
     let timeout = if cfg.contains("timeout") { cfg.timeout } else { 30 };
-    let cmd = rt::container_cmd() + " stop -t " + sh_quote("" + timeout) + " " + sh_quote(name);
+    let cmd = host_runtime(host) + " stop -t " + sh_quote("" + timeout) + " " + sh_quote(name);
     absent_is_ok(ssh_exec(host, cmd))
 }
 
@@ -498,7 +508,7 @@ fn docker_stop(host, name) {
 
 // docker_remove(host, name) — remove a container.
 fn docker_remove(host, name) {
-    let cmd = rt::container_cmd() + " rm -f " + sh_quote(name);
+    let cmd = host_runtime(host) + " rm -f " + sh_quote(name);
     absent_is_ok(ssh_exec(host, cmd))
 }
 
@@ -515,7 +525,7 @@ fn docker_remove(host, name) {
 // idempotent retry case) is still treated as success; anything else (name conflict, permission
 // denied, daemon down, ...) is now surfaced as a real failure instead of masked.
 fn docker_rename(host, old_name, new_name) {
-    let cmd = rt::container_cmd() + " rename " + sh_quote(old_name) + " " + sh_quote(new_name);
+    let cmd = host_runtime(host) + " rename " + sh_quote(old_name) + " " + sh_quote(new_name);
     absent_is_ok(ssh_exec(host, cmd))
 }
 
@@ -524,7 +534,7 @@ fn docker_rename(host, old_name, new_name) {
 // Does NOT swallow failure (no `|| true`) — the caller checks `.ok` and throws with its own context,
 // same as docker_run.
 fn docker_restart(host, name) {
-    let cmd = rt::container_cmd() + " restart " + sh_quote(name);
+    let cmd = host_runtime(host) + " restart " + sh_quote(name);
     ssh_exec(host, cmd)
 }
 
@@ -536,7 +546,7 @@ fn docker_network_create(host, name) {
     // real remote failure needs its stderr text intact for docker_network_create_all's throw
     // message below (the redirect folded stderr into stdout, so that throw —
     // which only reads r.stderr — printed an empty reason on every real failure).
-    let cmd = rt::container_cmd() + " network create " + sh_quote(name);
+    let cmd = host_runtime(host) + " network create " + sh_quote(name);
     let r = ssh_exec(host, cmd);
     if r.ok {
         return r;
@@ -601,7 +611,7 @@ fn docker_image_id(host, tag) {
 // for that, called separately from `deploy()` when `cfg.keep_images` is
 // set.
 fn docker_cleanup(host, cfg) {
-    let _cmd = rt::container_cmd();
+    let _cmd = host_runtime(host);
     let r1 = ssh_exec(host, _cmd + " container prune -f 2>/dev/null || true");
     let r2 = ssh_exec(host, _cmd + " image prune -f 2>/dev/null || true");
     if !r1.ok { r1 } else { r2 }
@@ -629,7 +639,7 @@ fn docker_cleanup(host) {
 // A failure to even LIST images (SSH-level, or the runtime CLI itself erroring) is reported via
 // `ok: false` rather than guessed at — better to skip a pruning round than act on incomplete data.
 fn docker_prune_old_images(host, repo, keep_n, protect_tags) {
-    let _cmd = rt::container_cmd();
+    let _cmd = host_runtime(host);
     let r = ssh_exec(host, _cmd + " images " + sh_quote(repo) + " --format '{{.Tag}}|{{.CreatedAt}}'");
     if !r.ok {
         return #{ ok: false, removed: [], stderr: r.stderr };
@@ -678,7 +688,7 @@ fn docker_prune_old_images(host, repo, keep_n, protect_tags) {
 // `name`, which IS quoted. Never build `command` from untrusted input, and keep secrets out of
 // it (use ssh_exec_stdin / write_remote for those).
 fn docker_exec(host, name, command) {
-    ssh_exec(host, rt::container_cmd() + " exec " + sh_quote(name) + " " + command)
+    ssh_exec(host, host_runtime(host) + " exec " + sh_quote(name) + " " + command)
 }
 
 // ---------------------------------------------------------------------------
@@ -688,7 +698,7 @@ fn docker_exec(host, name, command) {
 // docker_logs(host, name, cfg) — recent logs from a container.  cfg: #{tail: 100}
 fn docker_logs(host, name, cfg) {
     let tail = if cfg.contains("tail") { cfg.tail } else { 100 };
-    ssh_exec(host, rt::container_cmd() + " logs --tail " + sh_quote("" + tail) + " " + sh_quote(name) + " 2>&1")
+    ssh_exec(host, host_runtime(host) + " logs --tail " + sh_quote("" + tail) + " " + sh_quote(name) + " 2>&1")
 }
 
 // docker_logs(host, name) — 2-arg overload (tail 100).
@@ -705,6 +715,6 @@ private fn absent_is_ok(r) {
 
 // Promotion requires the new backend to exist. Missing-source is not success here.
 fn docker_promote(host, new_name, canonical) {
-    let cmd = rt::container_cmd() + " rename " + sh_quote(new_name) + " " + sh_quote(canonical);
+    let cmd = host_runtime(host) + " rename " + sh_quote(new_name) + " " + sh_quote(canonical);
     ssh_exec(host, cmd)
 }

@@ -74,11 +74,10 @@ fn reconcile(args: &ReconcileArgs) -> Result<(), String> {
             )?);
         }
     }
-    let runtime = status::runtime(&store, service);
     let mut clear = Vec::new();
     let mut unresolved = Vec::new();
     for host in hosts {
-        let report = status::inspect(&store, &history, &*runner, service, &host, false);
+        let report = status::inspect(&store, &history, &*runner, service, &host, false)?;
         let key = format!("{service}.transition.{host}");
         let mut verified = report.consistent();
         let mut action = "consistent";
@@ -94,7 +93,7 @@ fn reconcile(args: &ReconcileArgs) -> Result<(), String> {
                 report.target.as_ref() == Some(&t.old_target) && t.old_target != new_target;
             verified &= name_ok && (committed || restored);
             for name in [&t.new_name, &format!("{service}-web-old")] {
-                let (probe, _, _) = status::probe_container(&*runner, &host, &runtime, name);
+                let (probe, _, _) = status::probe_container(&*runner, &host, &report.runtime, name);
                 if !matches!(probe, ProbeResult::NotDeployed) {
                     println!(
                         "  Inspect {} before clearing the transition",

@@ -5,7 +5,31 @@ private fn batch_gate(hosts, cfg, more) {
             if !r.ok { throw "Batch verification failed on " + host + ": " + r.stderr; }
         }
     }
+    let readings = #{};
+    if cfg.contains("metric") {
+        let m = cfg.metric;
+        let samples = if m.contains("samples") { m.samples } else { 1 };
+        for h in hosts { readings[h] = []; }
+        for i in 0..samples {
+            if i > 0 && m.contains("interval") { sleep(m.interval); }
+            for h in hosts {
+                let r = ssh_exec(h, m.command);
+                if is_dry_run() { continue; }
+                if !r.ok { throw "Metric command failed on " + h; }
+                let raw = r.stdout;
+                raw.trim();
+                let value = 0.0;
+                try { value = parse_float(raw); } catch { throw "Invalid metric on " + h; }
+                if !value.is_finite() { throw "Invalid metric on " + h; }
+                if (m.contains("min") && value < m.min) || (m.contains("max") && value > m.max) {
+                    throw "Metric outside allowed range on " + h + " (" + value + ")";
+                }
+                readings[h].push(value);
+            }
+        }
+    }
     if more && cfg.contains("batch_pause") { sleep(cfg.batch_pause); }
+    readings
 }
 
 private fn unrestored_flag(service, host) {
@@ -170,7 +194,7 @@ private fn deploy_one_host(host, image, service, cfg) {
             session_set(unrestored_key, "0");
         }
     });
-    state_set(service + ".transition." + host, to_json(#{old_target: old_target, new_name: new_name, new_port: new_host_port, image: image}));
+    state_set(service + ".transition." + host, to_json(#{runtime: host_runtime(host), old_target: old_target, new_name: new_name, new_port: new_host_port, image: image}));
     let r = docker::docker_run(host, image, new_name, #{
         ports: pmap,
         envs: envs,

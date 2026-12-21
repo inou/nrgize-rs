@@ -47,3 +47,21 @@ fn webhook(url, payload) {
 fn slack(url, text) {
     webhook(url, "{\"text\":" + json_string(text) + "}")
 }
+
+// Emit only structured release metadata. Never include a command, response
+// body, exception or saved configuration in an external notification.
+fn deployment(cfg, operation, status, service, image, hosts) {
+    try {
+        let url = if cfg.contains("notify_webhook") { cfg.notify_webhook }
+                  else if env_or("NRG_SECRET_DEPLOY_WEBHOOK", "") != "" { secret("DEPLOY_WEBHOOK") }
+                  else { return; };
+        if type_of(url) != "Secret" { return; }
+        let response = webhook(url, to_json(#{
+            operation: operation, status: status, service: service, image: image,
+            hosts: hosts, destination: nrg_dest()
+        }));
+        if !response.ok { print("[warn] deployment webhook failed (HTTP " + response.status + ")"); }
+    } catch {
+        print("[warn] deployment webhook unavailable");
+    }
+}

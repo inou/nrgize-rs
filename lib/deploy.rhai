@@ -19,6 +19,7 @@
 // per-run session store (see lib/runtime.rhai), not module globals — it is
 // NOT the durable StateStore, so it never leaks into a later run.
 
+import "std/notify" as notify;
 import "std/docker" as docker;
 import "std/caddy" as proxy;
 import "std/deploy_config" as deploy_config;
@@ -84,6 +85,20 @@ import "std/runtime" as rt;
 //
 // Throws if any host fails; attempts best-effort fleet compensation before re-raising.
 fn deploy(hosts, image, service, cfg) {
+    try {
+        if cfg.contains("runtimes") {
+            with_host_runtimes(cfg.runtimes, || deploy_inner(hosts, image, service, cfg, false));
+        } else {
+            deploy_inner(hosts, image, service, cfg, false);
+        }
+    } catch (e) {
+        notify::deployment(cfg, "deploy", "failed", service, image, hosts);
+        throw e;
+    }
+    notify::deployment(cfg, "deploy", "succeeded", service, state_get(service + ".image"), hosts);
+}
+
+private fn deploy_inner(hosts, image, service, cfg, is_rollback) {
     // REFUSE to run nested inside an already-active transaction(). deploy() wraps its own transaction() around the rolling loop,
     // then runs POST-COMMIT cleanup (rename/stop/remove the old container) right after that
     // transaction returns Ok, treating the commit as final. But a nested transaction's
@@ -297,6 +312,8 @@ fn deploy(hosts, image, service, cfg) {
     // Collect the per-host new-container names so the POST-COMMIT pass can finish
     // the swap (rename new->canonical, remove old) once the whole fleet is up.
     let rolled = [];
+    let metrics = #{};
+    let width = if cfg.contains("parallelism") { cfg.parallelism } else { 1 };
     let undo_host = hosts[0];
     let unrestored_hosts = hosts;
     // "none" | "running" | "ok" | "failed": how pre_deploy went, as seen by the undo
@@ -430,32 +447,40 @@ fn deploy(hosts, image, service, cfg) {
         }
 
         print("\n--- Deploy (fleet-atomic) ---");
-        let batch = [];
+        let options = #{
+            version: version,
+            container_port: container_port,
+            envs: envs,
+            volumes: volumes,
+            health_path: health_path,
+            health_attempts: health_attempts,
+            health_interval: health_interval,
+            health_consecutive: health_consecutive,
+            health_timeout: health_timeout,
+            network: network,
+            publish_all_interfaces: publish_all_interfaces,
+            pre_deploy_cmd: pre_deploy_cmd,
+            domain: domain,
+        };
         let size = if canary > 0 { canary } else { batch_size };
-        for host in hosts {
-            print("\n  [" + host + "]");
-            let result = deploy_one_host(host, image, service, #{
-                version: version,
-                container_port: container_port,
-                envs: envs,
-                volumes: volumes,
-                health_path: health_path,
-                health_attempts: health_attempts,
-                health_interval: health_interval,
-                health_consecutive: health_consecutive,
-                health_timeout: health_timeout,
-                network: network,
-                publish_all_interfaces: publish_all_interfaces,
-                pre_deploy_cmd: pre_deploy_cmd,
-                domain: domain,
-            });
-            rolled.push(result);
-            batch.push(host);
-            if batch.len() == size || rolled.len() == hosts.len() {
-                batch_gate(batch, cfg, rolled.len() < hosts.len());
-                batch = [];
-                size = batch_size;
+        while rolled.len() < hosts.len() {
+            let batch = hosts.extract(rolled.len(), size);
+            let start = 0;
+            while start < batch.len() {
+                let wave = batch.extract(start, width);
+                for h in wave { print("\n  [" + h + "]"); }
+                if wave.len() == 1 || is_dry_run() {
+                    for h in wave { rolled.push(deploy_one_host(h, image, service, options)); }
+                } else {
+                    let results = rollout_wave(wave, image, service, options,
+                        |h, img, svc, opts| deploy_one_host(h, img, svc, opts));
+                    for row in results { rolled.push(row); }
+                }
+                start += wave.len();
             }
+            let readings = batch_gate(batch, cfg, rolled.len() < hosts.len());
+            for h in readings.keys() { metrics[h] = readings[h]; }
+            size = batch_size;
         }
     });
 
@@ -595,7 +620,11 @@ fn deploy(hosts, image, service, cfg) {
     release["nrg.runtime.cmd"] = rt::container_cmd();
     release["nrg.runtime.name"] = rt::runtime_name();
 
+    let runtimes = #{};
+    let targets = #{};
     for entry in rolled {
+        runtimes[entry.host] = host_runtime(entry.host);
+        targets[entry.host] = "localhost:" + entry.new_port;
         release[service + ".port." + entry.host] = "" + entry.new_port;
         release[service + ".target." + entry.host] = "localhost:" + entry.new_port;
     }
@@ -603,6 +632,7 @@ fn deploy(hosts, image, service, cfg) {
         else if probe_record != () { to_json(probe_record) } else { () };
     release[service + ".history"] = release_snapshot(service, to_json(#{
         id: 0, version: version, image: image, deployed_at: release[service + ".deployed_at"],
+        runtimes: runtimes, targets: targets, metrics: metrics, rollback: is_rollback, parallelism: width,
         hosts: hosts, runtime: rt::container_cmd(), config: release[service + ".config"], migration: migration_record,
     }), limit);
     if stale_keys.is_empty() { state_update(release); } else { state_update(release, stale_keys); }
@@ -787,6 +817,17 @@ private fn call_post_rollback_hook(service, image, hosts) {
 // through the nested deploy and any requested migration undo. The same
 // state_update as a forward deploy advances history only after success.
 fn rollback(hosts, service, cfg) {
+    try {
+        let runtimes = recorded_runtimes(service, hosts);
+        with_host_runtimes(runtimes, || rollback_inner(hosts, service, cfg));
+    } catch (e) {
+        notify::deployment(cfg, "rollback", "failed", service, "", hosts);
+        throw e;
+    }
+    notify::deployment(cfg, "rollback", "succeeded", service, state_get(service + ".image"), hosts);
+}
+
+private fn rollback_inner(hosts, service, cfg) {
     if in_transaction() {
         throw "rollback() cannot be called from inside an active transaction() — nesting it " +
               "would let an unrelated later failure resurrect this rollback's already-committed " +
@@ -998,7 +1039,7 @@ fn rollback(hosts, service, cfg) {
         // The outer rollback already took the locks and ran the hook.
         replay.skip_lock = true;
         replay.__skip_pre_deploy_hook = true;
-        deploy(hosts, image, service, replay);
+        deploy_inner(hosts, image, service, replay, true);
     } catch (err) {
         if !skip_lock { for lock_host in lock_hosts { release_deploy_lock(lock_host, lock_dir, service); } }
         throw err;

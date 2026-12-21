@@ -21,9 +21,9 @@ fn validate_hosts(hosts, service) {
 
 fn validate_options(cfg, count, service) {
     let integers = ["container_port", "health_attempts", "health_interval", "health_consecutive",
-                    "keep_images", "history_limit", "canary", "batch_size", "batch_pause"];
+                    "keep_images", "history_limit", "canary", "batch_size", "batch_pause", "parallelism"];
     let flags = ["skip_build", "skip_push", "skip_lock", "publish_all_interfaces", "pin_digest", "__skip_pre_deploy_hook"];
-    let maps = ["build_args", "envs", "volumes"];
+    let maps = ["build_args", "envs", "volumes", "runtimes", "metric"];
     let strings = ["health_path", "build_context", "dockerfile", "platform", "build_host", "network",
                    "pre_deploy", "pre_deploy_cmd", "pre_deploy_undo", "pre_deploy_version", "post_deploy_cmd",
                    "domain", "proxy", "proxy_version", "batch_check", "__release_version"];
@@ -38,6 +38,8 @@ fn validate_options(cfg, count, service) {
             if t != "map" { throw "cfg." + k + " must be a map"; }
         } else if strings.contains(k) {
             if t != "string" { throw "cfg." + k + " must be a string"; }
+        } else if k == "notify_webhook" {
+            if t != "Secret" { throw "cfg.notify_webhook must be a Secret"; }
         } else if k == "health_timeout" {
             if (t != "i64" && t != "f64") || cfg[k] <= 0 || (t == "f64" && !cfg[k].is_finite()) { throw "cfg.health_timeout must be > 0 and finite"; }
         } else {
@@ -51,6 +53,10 @@ fn validate_options(cfg, count, service) {
     if cfg.contains("canary") && cfg.canary > count { throw "cfg.canary exceeds host count"; }
     if cfg.contains("batch_size") && cfg.batch_size < 1 { throw "cfg.batch_size must be positive"; }
     if cfg.contains("history_limit") && cfg.history_limit < 2 { throw "cfg.history_limit must be at least 2"; }
+    if cfg.contains("parallelism") && (cfg.parallelism < 1 || cfg.parallelism > 32) {
+        throw "cfg.parallelism must be between 1 and 32";
+    }
+    if cfg.contains("metric") { validate_metric(cfg.metric); }
     check_proxy_cfg(cfg);
     let platform = if cfg.contains("platform") { cfg.platform } else { "" };
     let skip_build = if cfg.contains("skip_build") { cfg.skip_build } else { false };
@@ -118,4 +124,21 @@ fn prepare_env(envs) {
         docker::validate_env_entry(k, live[k]);
     }
     #{ saved:saved, live:live }
+}
+
+private fn validate_metric(m) {
+    if type_of(m.command) != "string" || m.command == "" || (!m.contains("min") && !m.contains("max")) {
+        throw "cfg.metric requires command and at least one of min or max";
+    }
+    for k in m.keys() {
+        if k == "min" || k == "max" {
+            let t = type_of(m[k]);
+            if t != "i64" && (t != "f64" || !m[k].is_finite()) { throw "Expected a finite metric threshold"; }
+        } else if k == "samples" || k == "interval" {
+            if type_of(m[k]) != "i64" || m[k] < 0 || (k == "samples" && (m[k] == 0 || m[k] > 100)) {
+                throw "Expected 1-100 metric samples and a nonnegative interval";
+            }
+        } else if k != "command" { throw "Unknown cfg.metric option " + k; }
+    }
+    if m.contains("min") && m.contains("max") && m.min > m.max { throw "Invalid metric range"; }
 }

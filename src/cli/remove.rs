@@ -93,10 +93,13 @@ pub fn execute(args: &RemoveArgs) -> i32 {
         return 0;
     }
 
-    let container_cmd = store
-        .get(&format!("{}.runtime.cmd", args.service))
-        .or_else(|| store.get("nrg.runtime.cmd"))
-        .unwrap_or_else(|| "docker".to_string());
+    let runtimes = match super::host_runtimes(&store, &args.service, &hosts) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return 1;
+        }
+    };
     let container = format!("{}-web", args.service);
 
     if !args.yes {
@@ -134,8 +137,8 @@ pub fn execute(args: &RemoveArgs) -> i32 {
     let runner = RealRunner::default();
     let mut all_ok = true;
     let mut removed_hosts = Vec::new();
-    for host in &hosts {
-        match remove_container(&runner, host, &container_cmd, &container) {
+    for (host, runtime) in hosts.iter().zip(&runtimes) {
+        match remove_container(&runner, host, runtime, &container) {
             Ok(()) => {
                 println!("{host}: removed");
                 removed_hosts.push(host.clone());

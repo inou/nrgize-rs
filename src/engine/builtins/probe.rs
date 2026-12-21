@@ -29,13 +29,13 @@ use std::sync::Arc;
 /// stale value regardless of what (if anything) this run's own script configured is exactly
 /// the "runtime choice leaks across runs" bug; `session` is fresh (empty)
 /// every run, so a script that never calls `set_runtime()` always probes with the true default.
-fn runtime_cmd(ctx: &RunCtx) -> String {
-    ctx.session
-        .lock()
-        .unwrap()
-        .get("nrg.runtime.cmd")
+fn runtime_cmd(ctx: &RunCtx, host: &str) -> String {
+    let session = ctx.session.lock().unwrap();
+    session
+        .get(&format!("nrg.runtime.host.{host}"))
+        .or_else(|| session.get("nrg.runtime.cmd"))
         .cloned()
-        .unwrap_or_else(|| "docker".to_string())
+        .unwrap_or_else(|| "docker".into())
 }
 
 /// Only an explicit object absence is idempotent. Missing sockets, executables
@@ -325,6 +325,48 @@ fn scan_free_port(ctx: &RunCtx, host: &str, base: i64) -> Result<i64, Box<EvalAl
 }
 
 pub fn register(engine: &mut Engine, ctx: SharedCtx) {
+    let c = ctx.clone();
+    engine.register_fn("host_runtime", move |host: &str| runtime_cmd(&c, host));
+    let c = ctx.clone();
+    engine.register_fn(
+        "with_host_runtimes",
+        move |context: rhai::NativeCallContext,
+              overrides: rhai::Map,
+              body: rhai::FnPtr|
+              -> Result<rhai::Dynamic, Box<EvalAltResult>> {
+            if c.txn.lock().unwrap().wave_active {
+                return Err("Cannot change runtime bindings inside a rollout worker".into());
+            }
+            let mut bindings = Vec::new();
+            for (host, value) in overrides {
+                let cmd = value
+                    .into_string()
+                    .map_err(|_| "runtime must be a string")?;
+                if !crate::engine::releases::valid_runtime(&cmd) {
+                    return Err(format!("Invalid runtime for {host}").into());
+                }
+                bindings.push((format!("nrg.runtime.host.{host}"), cmd));
+            }
+            let mut previous = Vec::new();
+            {
+                let mut session = c.session.lock().unwrap();
+                for (key, cmd) in bindings {
+                    let old = session.insert(key.clone(), cmd);
+                    previous.push((key, old));
+                }
+            }
+            let result = body.call_within_context(&context, ());
+            let mut session = c.session.lock().unwrap();
+            for (key, old) in previous {
+                if let Some(cmd) = old {
+                    session.insert(key, cmd);
+                } else {
+                    session.remove(&key);
+                }
+            }
+            result
+        },
+    );
     engine.register_fn("runtime_container_absent", missing_container);
     // container_running(host, name) -> bool
     // A read of the host's real state in both modes. A probe that fails to run throws in a live
@@ -335,7 +377,7 @@ pub fn register(engine: &mut Engine, ctx: SharedCtx) {
             "container_running",
             move |host: &str, name: &str| -> Result<bool, Box<EvalAltResult>> {
                 read_or_assume(&ctx, host, name, false, || {
-                    real_inspect_running(&ctx.runner, &runtime_cmd(&ctx), host, name)
+                    real_inspect_running(&ctx.runner, &runtime_cmd(&ctx, host), host, name)
                 })
             },
         );
@@ -348,7 +390,7 @@ pub fn register(engine: &mut Engine, ctx: SharedCtx) {
             "container_image_id",
             move |host: &str, tag: &str| -> Result<String, Box<EvalAltResult>> {
                 read_or_assume(&ctx, host, &format!("image {tag}"), String::new(), || {
-                    real_image_id(&ctx.runner, &runtime_cmd(&ctx), host, tag)
+                    real_image_id(&ctx.runner, &runtime_cmd(&ctx, host), host, tag)
                 })
             },
         );
@@ -361,7 +403,7 @@ pub fn register(engine: &mut Engine, ctx: SharedCtx) {
             "container_healthy",
             move |host: &str, name: &str| -> Result<bool, Box<EvalAltResult>> {
                 read_or_assume(&ctx, host, name, false, || {
-                    real_inspect_healthy(&ctx.runner, &runtime_cmd(&ctx), host, name)
+                    real_inspect_healthy(&ctx.runner, &runtime_cmd(&ctx, host), host, name)
                 })
             },
         );

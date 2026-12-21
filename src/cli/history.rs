@@ -29,19 +29,46 @@ pub fn execute(args: &HistoryArgs) -> i32 {
             .filter(|(_, v)| v.current == r.id)
             .map(|(k, _)| k.clone())
             .collect();
+        let operation = if r.rollback { "rollback" } else { "deploy" };
+        let previous: Vec<_> = h
+            .hosts
+            .iter()
+            .filter(|(_, v)| v.previous == Some(r.id))
+            .map(|(k, _)| k.clone())
+            .collect();
         if args.json {
-            rows.push(serde_json::json!({"id":r.id,"version":r.version,"image":r.image,"deployed_at":r.deployed_at,
-                "hosts":r.hosts,"current_hosts":active,"runtime":r.runtime,"schema_probe":r.migration.is_some()}));
+            rows.push(serde_json::json!({
+                "id": r.id, "version": r.version, "image": r.image, "deployed_at": r.deployed_at,
+                "hosts": r.hosts, "current_hosts": active, "previous_hosts": previous, "runtime": r.runtime,
+                "schema_probe": r.migration.is_some(), "operation":operation, "runtimes": r.runtimes,
+                "targets": r.targets, "metrics":r.metrics, "parallelism":r.parallelism
+            }));
         } else {
             println!(
-                "#{}  {}  {}  {}  hosts [{}]  current [{}]",
+                "#{}  {}  {}  {}  {}  current [{}]  previous [{}]",
                 r.id,
                 display_safe(&r.deployed_at),
+                operation,
                 display_safe(&r.version),
                 display_safe(&r.image),
-                display_safe(&r.hosts.join(", ")),
-                display_safe(&active.join(", "))
+                display_safe(&active.join(", ")),
+                display_safe(&previous.join(", "))
             );
+            for host in &r.hosts {
+                let target = r.targets.get(host).map_or("?", String::as_str);
+                let samples = r
+                    .metrics
+                    .get(host)
+                    .map(|values| format!("  metric {values:?}"))
+                    .unwrap_or_default();
+                println!(
+                    "    {}  {}  {}{}",
+                    display_safe(host),
+                    r.runtime_for(host),
+                    display_safe(target),
+                    samples
+                );
+            }
         }
     }
     if args.json {

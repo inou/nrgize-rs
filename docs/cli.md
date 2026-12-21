@@ -26,6 +26,8 @@ nrg <command> --help  # list the flags of one command
 | [`nrg rehearse`](#nrg-rehearse) | Test a recipe on your own machine in a temporary folder. |
 | [`nrg secrets`](#nrg-secrets) | Create a key and store encrypted secrets. |
 | [`nrg setup`](#nrg-setup) | Prepare a new host: install Docker, start the proxy. |
+| [`nrg dashboard`](#nrg-dashboard) | Watch host health and traffic routes in the terminal. |
+| [`nrg restore`](#nrg-restore) | Check the latest state backup and optionally restore it. |
 | [`nrg status`](#nrg-status) | Show what is deployed and whether it is running. |
 | [`nrg audit`](#nrg-audit) | Show the history of past runs. |
 | [`nrg logs`](#nrg-logs) | Read a service's container logs from every host. |
@@ -475,6 +477,28 @@ What happens, in order:
 
 `nrg setup` does not start your accessories (databases and so on). Write a function for that and call it with `nrg run`. It installs Docker only, not Podman. The network and proxy steps run `docker` commands, so a Podman-only host fails there and `nrg setup` warns you first.
 
+## `nrg dashboard`
+
+```sh
+nrg dashboard [service] [--offline] [--once] [--interval <seconds>]
+```
+
+The dashboard reads the same state and live probes as `nrg status`. Select a host with the arrow keys or **j** and **k** to see expected, previous and observed images, the runtime, published ports and Caddy route. **r** requests a refresh and **q** or Esc closes the dashboard. Pending transitions, mixed releases, failed probes and drift are highlighted.
+
+Refreshes start 10 seconds after the last poll finishes. Set `--interval` to 1–86400 seconds. `--offline` uses saved information only. `--once` prints a single plain-text snapshot. Redirected input or output also selects this mode. Use `nrg status --check --json` for automated decisions.
+
+## `nrg restore`
+
+```sh
+nrg restore
+nrg restore --apply
+nrg status --check
+```
+
+The first command validates `state.json.bak` and reports the number of keys and pending transitions. The backup covers **all destinations**. The command refuses `--dest`. The backup represents the previous state write, which may have happened halfway through a deployment.
+
+Stop deployments and inspect the backup before using `--apply`. It rechecks the backup under both state locks, keeps a private `state.json.pre-restore-*` copy of the old primary if present, and atomically replaces the primary. It leaves the backup intact. Encrypted backups need the project identity and restoring encrypted state needs both keys. Shared projects use `NRG_STATE_DIR`. The operation changes local or shared bookkeeping only. Check actual containers and routes in each destination before deploying again.
+
 ## `nrg status`
 
 Show what is deployed and whether it is running.
@@ -630,7 +654,7 @@ For a machine-readable plan, use `nrg run ship v42 --dry-run --json`. The same f
 
 ## `nrg history`
 
-`nrg history <service> [--json]` lists retained releases newest first in the selected destination. Each record has an ID, version, image, timestamp and participating hosts. Current hosts can differ after a partial rollout. The JSON report omits configuration and migration commands. Legacy state can only supply the last two images and may lack dates.
+`nrg history <service> [--json]` lists retained releases newest first in the selected destination. Each record has an ID, version, image, timestamp and participating hosts. New records also show whether a deploy or rollback produced the snapshot, which hosts use it as their previous release, and the per-host runtime, target and metric samples. JSON includes `parallelism`. Older records have limited metadata and default to the deploy label. Current hosts can differ after a partial rollout. The JSON report omits configuration and migration commands. Legacy state can only supply the last two images and may lack dates.
 
 ## `nrg reconcile`
 

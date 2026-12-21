@@ -43,6 +43,13 @@ const STANDARD_DEPLOY_OWN_KEYS = [
 
 // standard_deploy(cfg) — registry login → accessories → zero-downtime rolling deploy.
 fn standard_deploy(cfg) {
+    if cfg.contains("runtimes") {
+        return with_host_runtimes(cfg.runtimes, || standard_deploy_inner(cfg));
+    }
+    standard_deploy_inner(cfg)
+}
+
+private fn standard_deploy_inner(cfg) {
     // Required keys used to be accessed directly (cfg.service,
     // cfg.image_repo, …) with no existence check — a caller who forgot one got no clear,
     // actionable message naming what's missing. What actually happened varied by key and how far

@@ -32,15 +32,14 @@ import "std/runtime" as rt;
 //   password: a Secret (from secret("...")) — revealed only onto stdin.
 // Returns the ExecResult; throws on failure.
 //
-// `host == "local"` resolves via `rt::local_build_cmd()`, not
-// `rt::container_cmd()` — the SAME split `lib/docker.rhai`'s `docker_build`/`docker_push` already
-// use, and for the same reason. Without it, a macOS user who installs Apple's `container` tool
+// Match docker_build and docker_push by using rt::local_build_cmd() locally and
+// host_runtime(host) remotely. Otherwise a macOS user who installs Apple's `container` tool
 // (which `local_build_cmd()` then silently prefers for LOCAL builds/pushes) would still
 // authenticate the OLD runtime here, so a subsequent local push would 401 despite this call
 // having reported success. Apple's tool namespaces this under `registry login` and takes `server`
 // as a trailing positional argument (same option-then-positional shape docker already uses).
 fn registry_login(host, server, username, password) {
-    let cmd_name = if host == "local" { rt::local_build_cmd() } else { rt::container_cmd() };
+    let cmd_name = if host == "local" { rt::local_build_cmd() } else { host_runtime(host) };
     // The password goes to --password-stdin; it is NOT on the command line. server/username flow
     // from user input — sh_quote them (issue #10).
     let cmd = if cmd_name == "container" {
@@ -86,7 +85,7 @@ fn ecr_login(host, cfg) {
     let region = if cfg.contains("region") { cfg.region } else { "us-east-1" };
     let account_id = if cfg.contains("account_id") { cfg.account_id } else { "" };
 
-    let _cmd = if host == "local" { rt::local_build_cmd() } else { rt::container_cmd() };
+    let _cmd = if host == "local" { rt::local_build_cmd() } else { host_runtime(host) };
     let server = if account_id != "" {
         account_id + ".dkr.ecr." + region + ".amazonaws.com"
     } else {

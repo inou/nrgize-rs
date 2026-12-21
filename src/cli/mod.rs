@@ -1,5 +1,6 @@
 pub mod app;
 pub mod audit;
+pub mod dashboard;
 pub mod doctor;
 pub mod exec;
 pub mod history;
@@ -9,6 +10,7 @@ pub mod logs;
 pub mod reconcile;
 pub mod rehearse;
 pub mod remove;
+pub mod restore;
 pub mod rollback;
 pub mod run;
 pub mod secrets;
@@ -19,6 +21,18 @@ pub mod tasks;
 pub mod validate;
 
 use clap::{Parser, Subcommand};
+
+pub(super) fn host_runtimes(
+    store: &crate::engine::state::StateStore,
+    service: &str,
+    hosts: &[String],
+) -> Result<Vec<String>, String> {
+    let history = crate::engine::releases::History::load(store, service)?;
+    hosts
+        .iter()
+        .map(|h| history.runtime_for(store, service, h))
+        .collect()
+}
 
 #[derive(Parser)]
 #[command(
@@ -39,6 +53,10 @@ pub struct Cli {
 
 #[derive(Subcommand)]
 pub enum Commands {
+    /// Monitor deployments and inspect host health in a read-only terminal dashboard.
+    Dashboard(dashboard::DashboardArgs),
+    /// Verify the last state backup or restore all destinations with --apply.
+    Restore(restore::RestoreArgs),
     /// Inspect route and container consistency and optionally clear verified journals.
     Reconcile(reconcile::ReconcileArgs),
     /// Check a trusted deploy script or task with dry-run semantics (read probes run).
