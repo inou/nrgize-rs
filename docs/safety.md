@@ -314,6 +314,7 @@ The limits apply to `ssh_exec`, `local_exec`, steps, and the standard library ca
 
 What `nrg` does not do:
 
+- **Resumable deployments commit per batch.** Earlier batches survive a later failure. A retry verifies each saved checkpoint and blocks on unresolved transitions. See [resumable batches](deploy.md#resumable-batches).
 - **Rollback depends on retained images.** `nrg rollback` selects the previous release per host. Use `nrg history` and `--to` for older snapshots, or supply an explicit image with `--image`. By default the database and volume data stay as they are. [Rollback with `--undo-pre-deploy`](deploy.md#undoing-the-migration) can run a saved migration undo after the container rollback. It cannot restore lost volume data.
 - **`--dest` separates state, not containers.** `--dest staging` keeps its own state and secrets, but the container is always named `<service>-web`. Two destinations on one host would replace each other. Give each destination its own hosts.
 - **`http_*` calls are not under the command time limit.** `http_get` and the others have their own timeout, 30 seconds by default, and nothing stops a script from retrying them for longer. They also do not follow redirects. A redirect is returned as the answer.

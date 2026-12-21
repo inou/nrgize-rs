@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::process::Command;
 #[cfg(test)]
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 /// Raw output of a single command.
 #[derive(Debug, Clone)]
@@ -27,6 +28,10 @@ pub struct RunOptions {
 /// `Send + Sync` so it can be shared across the parallel fan-out threads.
 pub trait CommandRunner: Send + Sync {
     fn run_ssh(&self, host: &str, cmd: &str) -> RawOutput;
+    /// Verification shares a monotonic deadline across the entire fleet.
+    fn run_ssh_bounded(&self, host: &str, cmd: &str, _budget: Duration) -> RawOutput {
+        self.run_ssh(host, cmd)
+    }
     /// Best-effort owned-resource cleanup must still run while an interrupt is pending.
     fn run_ssh_cleanup(&self, host: &str, cmd: &str) -> RawOutput {
         self.run_ssh(host, cmd)
@@ -107,6 +112,16 @@ fn exit_code_of(status: &std::process::ExitStatus) -> i64 {
     status.code().unwrap_or(-1) as i64
 }
 
+fn command_timeout() -> Duration {
+    Duration::from_secs(
+        std::env::var("NRG_COMMAND_TIMEOUT_SECS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or(600),
+    )
+}
+
 /// Spawn a command with all three stdio piped, write `stdin` concurrently with draining
 /// stdout/stderr, and collect output.
 ///
@@ -134,18 +149,11 @@ fn piped_io(
     sink: Option<std::fs::File>,
     observe: Option<(&[String], bool)>,
     interrupt: Option<&std::sync::atomic::AtomicBool>,
-    timeout_override: Option<u64>,
+    timeout_override: Option<Duration>,
 ) -> RawOutput {
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
-    let timeout = timeout_override
-        .or_else(|| {
-            std::env::var("NRG_COMMAND_TIMEOUT_SECS")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .filter(|n| *n > 0)
-        })
-        .unwrap_or(600);
+    let timeout = timeout_override.unwrap_or_else(command_timeout);
     let limit = std::env::var("NRG_MAX_OUTPUT_BYTES")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -229,7 +237,7 @@ fn piped_io(
                 break;
             }
             if interrupt.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
-                || start.elapsed() >= Duration::from_secs(timeout)
+                || start.elapsed() >= timeout
             {
                 cancelled = interrupt.is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed));
                 timed_out = !cancelled;
@@ -444,7 +452,7 @@ impl RealRunner {
             None,
             Some((secrets, options.stream)),
             self.interrupted.as_deref(),
-            options.timeout_secs,
+            options.timeout_secs.map(Duration::from_secs),
         )
     }
 
@@ -601,7 +609,7 @@ impl CommandRunner for RealRunner {
                 None,
                 Some((secrets, options.stream)),
                 self.interrupted.as_deref(),
-                options.timeout_secs,
+                options.timeout_secs.map(Duration::from_secs),
             )
         } else {
             let mut command = Command::new("sh");
@@ -615,7 +623,7 @@ impl CommandRunner for RealRunner {
                 None,
                 Some((secrets, options.stream)),
                 self.interrupted.as_deref(),
-                options.timeout_secs,
+                options.timeout_secs.map(Duration::from_secs),
             )
         }
     }
@@ -714,6 +722,10 @@ impl CommandRunner for RealRunner {
         }
     }
     fn run_ssh(&self, host: &str, cmd: &str) -> RawOutput {
+        self.run_ssh_bounded(host, cmd, Duration::MAX)
+    }
+
+    fn run_ssh_bounded(&self, host: &str, cmd: &str, budget: Duration) -> RawOutput {
         let mut c = match self.ssh_command(host) {
             Ok(c) => c,
             Err(e) => return rejected(e),
@@ -725,7 +737,7 @@ impl CommandRunner for RealRunner {
             None,
             None,
             self.interrupted.as_deref(),
-            None,
+            Some(budget.min(command_timeout())),
         )
     }
 

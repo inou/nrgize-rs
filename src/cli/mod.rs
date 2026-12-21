@@ -1,6 +1,7 @@
 pub mod app;
 pub mod audit;
 pub mod dashboard;
+pub mod diff;
 pub mod doctor;
 pub mod exec;
 pub mod history;
@@ -55,6 +56,8 @@ pub struct Cli {
 pub enum Commands {
     /// Monitor deployments and inspect host health in a read-only terminal dashboard.
     Dashboard(dashboard::DashboardArgs),
+    /// Compare two retained release snapshots without revealing configuration values.
+    Diff(diff::DiffArgs),
     /// Verify the last state backup or restore all destinations with --apply.
     Restore(restore::RestoreArgs),
     /// Inspect route and container consistency and optionally clear verified journals.

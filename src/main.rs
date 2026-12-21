@@ -51,6 +51,7 @@ fn main() {
     }
     let exit_code = match cli.command {
         Commands::Dashboard(args) => cli::dashboard::execute(&args),
+        Commands::Diff(args) => cli::diff::execute(&args),
         Commands::Restore(args) => cli::restore::execute(&args),
         Commands::Reconcile(args) => cli::reconcile::execute(&args),
         Commands::History(args) => cli::history::execute(&args),

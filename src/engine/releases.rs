@@ -22,6 +22,8 @@ pub struct Release {
     pub metrics: BTreeMap<String, Vec<f64>>,
     #[serde(default)]
     pub rollback: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_id: Option<String>,
     #[serde(default)]
     pub parallelism: Option<u32>,
     #[serde(default)]
@@ -144,6 +146,7 @@ impl History {
                     },
                     metrics: BTreeMap::new(),
                     rollback: false,
+                    resume_id: None,
                     parallelism: None,
                     hosts: hosts.clone(),
                     deployed_at: if current { get("deployed_at") } else { None }
@@ -218,7 +221,7 @@ impl History {
         Ok(())
     }
 
-    fn target(&self, hosts: &[String], selector: &str) -> Result<Option<&Release>, String> {
+    pub fn target(&self, hosts: &[String], selector: &str) -> Result<Option<&Release>, String> {
         if !selector.is_empty() {
             let found = if let Some(id) = selector.strip_prefix('#') {
                 id.parse().ok().and_then(|id| self.find(id))
@@ -275,8 +278,71 @@ impl History {
     }
 }
 
+// Called under the deployment locks. Only a current, healthy snapshot can
+// stand in for work on retry. Do not retain the state mutex during probes.
+fn verified_checkpoints(
+    ctx: &SharedCtx,
+    service: &str,
+    hosts: rhai::Array,
+    id: &str,
+    image: &str,
+    config: &str,
+) -> Result<rhai::Array, Box<EvalAltResult>> {
+    let history = History::load(&ctx.state.lock().unwrap(), service)?;
+    let checkpoints: Vec<_> = history
+        .entries
+        .iter()
+        .filter(|r| r.resume_id.as_deref() == Some(id))
+        .collect();
+    if checkpoints
+        .iter()
+        .any(|r| r.image != image || r.config != config)
+    {
+        return Err(
+            "Resume ID already belongs to a different image or release configuration".into(),
+        );
+    }
+    let mut completed = Vec::new();
+    for host in hosts {
+        let host = host.into_string().map_err(|_| "invalid checkpoint host")?;
+        let Some(release) = checkpoints.iter().rev().find(|r| r.hosts.contains(&host)) else {
+            continue;
+        };
+        if history.hosts.get(&host).map(|p| p.current) != Some(release.id)
+            || release.runtime_for(&host) != super::builtins::probe::runtime_cmd(ctx, &host)
+        {
+            return Err(format!("Release or runtime changed on {host} since checkpoint").into());
+        }
+        let saved = super::live::inspect(
+            &ctx.state.lock().unwrap(),
+            &history,
+            &*ctx.runner,
+            service,
+            &host,
+            true,
+        )?;
+        if saved.pending || saved.target.as_ref() != release.targets.get(&host) {
+            return Err(format!("Pending transition or changed target on {host}").into());
+        }
+        let live = super::live::probe_report(saved, &*ctx.runner, service);
+        ctx.check_interrupt()?;
+        if !live.consistent() || !super::live::health_check(&live, release, &*ctx.runner)? {
+            return Err(format!("Cannot verify deployment checkpoint on {host}").into());
+        }
+        completed.push(host.into());
+    }
+    Ok(completed)
+}
+
 pub fn register(engine: &mut Engine, ctx: SharedCtx) {
     engine.register_fn("pinned_image", pinned_image);
+    let c = ctx.clone();
+    engine.register_fn(
+        "verified_checkpoints",
+        move |service: &str, hosts: rhai::Array, id: &str, image: &str, config: &str| {
+            verified_checkpoints(&c, service, hosts, id, image, config)
+        },
+    );
     let c = ctx.clone();
     engine.register_fn(
         "recorded_runtimes",

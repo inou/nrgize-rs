@@ -43,7 +43,7 @@ brew install inou/nrg/nrg
 Or pin it per project with [mise](https://mise.jdx.dev):
 
 ```bash
-mise use --pin github:inou/nrgize-rs@0.5.0
+mise use --pin github:inou/nrgize-rs@0.6.0
 ```
 
 Check it worked with `nrg --version`. For checksums, pinning a version and the optional tools, see [Getting started](docs/getting-started.md#install).
@@ -129,6 +129,8 @@ nrg rollback shop --to v1 --dry-run
 ```
 
 Validation and dry runs evaluate trusted scripts and can read live hosts. After an interrupted switch, preview recovery with `nrg reconcile shop --host web1`. Add `--apply` to clear the journal once the saved release, container and route agree. See the [recovery checks](docs/cli.md#nrg-reconcile) and [deployment options](docs/deploy.md).
+
+The [0.6.0 guide](docs/releases/v0.6.0.md) covers bounded [verification under live traffic](docs/deploy.md#final-verification), [resumable batches](docs/deploy.md#resumable-batches) and [systemd deployments](docs/directory-releases.md#systemd). Use `nrg diff shop` to compare snapshots and `nrg dashboard shop --alerts` to inspect hosts that need attention. Press **l** for the selected container’s logs.
 
 ## Documentation
 

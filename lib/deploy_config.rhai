@@ -23,10 +23,10 @@ fn validate_options(cfg, count, service) {
     let integers = ["container_port", "health_attempts", "health_interval", "health_consecutive",
                     "keep_images", "history_limit", "canary", "batch_size", "batch_pause", "parallelism"];
     let flags = ["skip_build", "skip_push", "skip_lock", "publish_all_interfaces", "pin_digest", "__skip_pre_deploy_hook"];
-    let maps = ["build_args", "envs", "volumes", "runtimes", "metric"];
+    let maps = ["build_args", "envs", "volumes", "runtimes", "metric", "verification"];
     let strings = ["health_path", "build_context", "dockerfile", "platform", "build_host", "network",
                    "pre_deploy", "pre_deploy_cmd", "pre_deploy_undo", "pre_deploy_version", "post_deploy_cmd",
-                   "domain", "proxy", "proxy_version", "batch_check", "__release_version"];
+                   "domain", "proxy", "proxy_version", "batch_check", "resume_id", "__release_version"];
     for k in cfg.keys() {
         let t = type_of(cfg[k]);
         if integers.contains(k) {
@@ -57,6 +57,19 @@ fn validate_options(cfg, count, service) {
         throw "cfg.parallelism must be between 1 and 32";
     }
     if cfg.contains("metric") { validate_metric(cfg.metric); }
+    if cfg.contains("verification") { validate_verification(cfg.verification); }
+    if cfg.contains("resume_id") {
+        let id = cfg.resume_id;
+        id.trim();
+        if id == "" || id != cfg.resume_id { throw "Expected a nonblank resume_id"; }
+        if !cfg.contains("skip_build") || !cfg.skip_build || !cfg.contains("skip_push") || !cfg.skip_push ||
+           (cfg.contains("skip_lock") && cfg.skip_lock) || (cfg.contains("pin_digest") && cfg.pin_digest) {
+            throw "Resumable deployments require a prebuilt image, skip_build, skip_push and host locks. Pass any digest directly.";
+        }
+        for k in ["pre_deploy", "pre_deploy_undo", "pre_deploy_version"] {
+            if cfg.contains(k) && cfg[k] != "" { throw "Run migrations separately from resumable batches"; }
+        }
+    }
     check_proxy_cfg(cfg);
     let platform = if cfg.contains("platform") { cfg.platform } else { "" };
     let skip_build = if cfg.contains("skip_build") { cfg.skip_build } else { false };
@@ -138,7 +151,11 @@ private fn validate_metric(m) {
             if type_of(m[k]) != "i64" || m[k] < 0 || (k == "samples" && (m[k] == 0 || m[k] > 100)) {
                 throw "Expected 1-100 metric samples and a nonnegative interval";
             }
+        } else if k == "failures" {
+            if type_of(m.failures) != "i64" || m.failures < 1 { throw "Expected a positive metric failure count"; }
         } else if k != "command" { throw "Unknown cfg.metric option " + k; }
     }
+    let samples = if m.contains("samples") { m.samples } else { 1 };
+    if m.contains("failures") && m.failures > samples { throw "cfg.metric.failures exceeds samples"; }
     if m.contains("min") && m.contains("max") && m.min > m.max { throw "Invalid metric range"; }
 }

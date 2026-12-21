@@ -104,6 +104,7 @@ cmd = cmd.replace("/tmp/nrg-deploy-lock-", "{home}/lock-")
 cmd = cmd.replace("{SERVICE}-web", "{SERVICE}-{host}-web")
 cmd = cmd.replace("localhost:2019", "127.0.0.1:{admin}")
 cmd = cmd.replace('":443"', '"127.0.0.1:{public}"')
+cmd = cmd.replace("BLOCK_BATCH", "{home}/block")
 cmd = cmd.replace("METRIC_URL", "http://127.0.0.1:{public}/metric")
 if cmd.startswith("docker stop -t "):
     cmd = cmd.replace("stop -t '30'", "stop -t '1'")
@@ -123,7 +124,11 @@ os.execv("/bin/sh", ["sh","-c",cmd])
 
 
 def main():
-    with tempfile.TemporaryDirectory(prefix='nrg-fleet-',dir=NRG.parent) as name, ExitStack() as stack:
+    # Keep SSH control socket paths short and key files under a private parent.
+    sshd = '/usr/sbin/sshd'
+    if os.environ.get('NRG_TEST_SSHD_SUDO') == '1':
+        sshd = 'sudo -n ' + sshd
+    with tempfile.TemporaryDirectory(prefix='nrg-fleet-',dir=Path.home()) as name, ExitStack() as stack:
         root = Path(name)
         for key in ('hostkey', 'client'):
             checked('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', root/key)
@@ -132,7 +137,7 @@ def main():
     IdentityFile {root}/client
     IdentitiesOnly yes
     UserKnownHostsFile {root}/known
-    ProxyCommand /usr/sbin/sshd -i -f {root}/sshd-%h -e
+    ProxyCommand {sshd} -i -f {root}/sshd-%h -e
 """)
         ssh = root/'ssh'
         ssh.write_text(f'#!/bin/sh\nexec /usr/bin/ssh -F {root}/config "$@"\n')
@@ -150,6 +155,19 @@ fn ship(version) {
         container_port:PORT, skip_build:true, skip_push:true, health_attempts:6,
         health_interval:1, parallelism:2, batch_size:2,
         metric:#{command:"curl -fsS METRIC_URL",max:0.1}
+    });
+}
+fn late_failure() {
+    d::deploy(["blue","green"],"SERVICE:bad","SERVICE",#{
+        container_port:PORT, skip_build:true, skip_push:true, health_attempts:6,
+        health_interval:1, parallelism:2,
+        verification:#{duration:4,interval:2,failures:2,command:"curl -fsS METRIC_URL | grep -q 0.01"}
+    });
+}
+fn resume() {
+    d::deploy(["blue","green"],"SERVICE:v2","SERVICE",#{
+        container_port:PORT, skip_build:true, skip_push:true, health_attempts:6,
+        health_interval:1, resume_id:"fixture", batch_size:1, pre_deploy_cmd:"test ! -f BLOCK_BATCH"
     });
 }'''.replace('SERVICE', SERVICE).replace('PORT', str(app_port)))
         env = {k:v for k,v in os.environ.items() if not k.startswith('NRG_')}
@@ -169,6 +187,9 @@ fn ship(version) {
         assert 'Metric outside allowed range' in nrg('run', 'ship', 'bad', ok=False)
         verify('v1')
         print('PASS two real routes restored after metric failure', flush=True)
+        assert 'Verification failed' in nrg('run', 'late_failure', ok=False)
+        verify('v1')
+        print('PASS final verification window restored both routes', flush=True)
         (root/'green/fail-cleanup').touch()
         nrg('run', 'ship', 'v2')
         nrg('status', SERVICE, '--check', ok=False)
@@ -180,6 +201,14 @@ fn ship(version) {
         nrg('rollback', SERVICE)
         verify('v1')
         print('PASS blocked cleanup, verified reconciliation and rollback', flush=True)
+        (root/'green/block').touch()
+        assert 'Pre-deploy command failed on green' in nrg('run', 'resume', ok=False)
+        blue = checked('docker', 'inspect', '-f', '{{.Id}}', SERVICE + '-blue-web')
+        (root/'green/block').unlink()
+        assert 'verified checkpoint' in nrg('run', 'resume')
+        verify('v2')
+        assert checked('docker', 'inspect', '-f', '{{.Id}}', SERVICE + '-blue-web') == blue
+        print('PASS resumed only the unfinished host', flush=True)
 
 
 if __name__ == '__main__':

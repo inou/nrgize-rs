@@ -28,6 +28,7 @@ Run it with `nrg run ship`, or add `--dry-run` to see the plan first.
 | --- | --- | --- |
 | `std/deploy` | Zero-downtime rolling deploys, rollbacks and accessory containers | [Deploying containers](deploy.md) |
 | `std/release` | Versioned directories on a host, switched with a `current` symlink | [Directory releases](directory-releases.md) |
+| `std/systemd` | Deploy and roll back directory releases served by an existing systemd unit | [Systemd](directory-releases.md#systemd) |
 | `std/release_recipes` | Build defaults for Rails, Django, Next.js, Phoenix and Laravel | [Directory releases](directory-releases.md) |
 | `std/recipe` | One call that logs in to a registry, starts accessories and deploys | [Recipes](examples.md) |
 | `std/docker` | Build, push, pull, run, stop and inspect containers | none |
@@ -130,6 +131,10 @@ After a successful deploy, `deploy()` saves these keys in `.energize/state.json`
 | `<service>.transition.<host>` | A note written while a host is being switched. If it is still there later, `nrg` could not finish the switch. Check that host by hand. |
 
 Keep `.energize/state.json` out of git and backups. Only the encrypted secrets files are committed. See [what to commit](secrets.md#what-to-commit).
+
+## std/systemd
+
+Use `deploy(host, root, version, unit, cfg)` and `rollback(host, root, version, unit, cfg)` for directory releases with an existing systemd service. Both restart the unit, check that it is active and then run your optional health command. See the [example and permissions](directory-releases.md#systemd).
 
 ## std/release
 

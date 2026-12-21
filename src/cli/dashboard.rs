@@ -18,6 +18,12 @@ use std::{
 #[derive(clap::Args, Clone)]
 pub struct DashboardArgs {
     pub service: Option<String>,
+    /// Only probe this SSH alias.
+    #[arg(long)]
+    pub host: Option<String>,
+    /// Show only rows with alerts.
+    #[arg(long)]
+    pub alerts: bool,
     /// Read saved state without connecting to hosts.
     #[arg(long)]
     pub offline: bool,
@@ -29,14 +35,18 @@ pub struct DashboardArgs {
     pub interval: u64,
 }
 
+mod stream;
+use stream::{LogStream, Target};
+
 struct Row {
+    target: Option<Target>,
     label: String,
     details: Vec<String>,
     alert: bool,
 }
 
 fn snapshot(args: &DashboardArgs) -> Result<Vec<Row>, String> {
-    let (reports, _) = status::collect(&args.service, args.offline)?;
+    let (reports, _) = status::collect(&args.service, args.offline, args.host.as_deref())?;
     let mut rows = Vec::new();
     for report in reports {
         let service = display_safe(&report.service);
@@ -44,6 +54,7 @@ fn snapshot(args: &DashboardArgs) -> Result<Vec<Row>, String> {
         if report.hosts.is_empty() {
             rows.push(Row {
                 label: format!("{service}  no recorded hosts"),
+                target: None,
                 details: vec![],
                 alert: true,
             });
@@ -95,6 +106,11 @@ fn snapshot(args: &DashboardArgs) -> Result<Vec<Row>, String> {
                     display_safe(&h.host),
                     field(&h.expected_image)
                 ),
+                target: Some(Target {
+                    host: h.host,
+                    service: report.service.clone(),
+                    runtime: h.runtime,
+                }),
                 details,
                 alert,
             });
@@ -126,7 +142,10 @@ fn interactive(args: &DashboardArgs) -> io::Result<()> {
     let _screen = Screen;
     let mut out = io::stdout();
     execute!(out, EnterAlternateScreen, cursor::Hide)?;
-    let mut rows = Vec::new();
+    let mut all: Vec<Row> = Vec::new();
+    let mut alerts = args.alerts;
+    let mut stream: Option<LogStream> = None;
+    let mut log_error: Option<String> = None;
     let mut selected: usize = 0;
     let mut next = Instant::now();
     let mut task: Option<std::thread::JoinHandle<Result<Vec<Row>, String>>> = None;
@@ -141,15 +160,14 @@ fn interactive(args: &DashboardArgs) -> io::Result<()> {
                 .map_err(|_| io::Error::other("Refresh failed"))?;
             match result {
                 Ok(data) => {
-                    rows = data;
+                    all = data;
                     error = None;
                 }
                 Err(e) => {
                     error = Some(display_safe(&e));
-                    rows.clear();
+                    all.clear();
                 }
             }
-            selected = selected.min(rows.len().saturating_sub(1));
             next = Instant::now() + Duration::from_secs(args.interval);
             redraw = true;
         }
@@ -158,6 +176,14 @@ fn interactive(args: &DashboardArgs) -> io::Result<()> {
             task = Some(std::thread::Builder::new().spawn(move || snapshot(&args))?);
             redraw = true;
         }
+        let rows: Vec<_> = all.iter().filter(|row| !alerts || row.alert).collect();
+        selected = selected.min(rows.len().saturating_sub(1));
+        let target = rows.get(selected).and_then(|row| row.target.as_ref());
+        if stream.as_ref().is_some_and(|s| Some(&s.target) != target) {
+            stream = None;
+        }
+        let logs = stream.as_mut().map(LogStream::poll).transpose()?;
+        redraw |= logs.as_ref().is_some_and(|l| l.changed);
         if redraw {
             let (cols, height) = terminal::size()?;
             queue!(out, Clear(ClearType::All))?;
@@ -174,8 +200,13 @@ fn interactive(args: &DashboardArgs) -> io::Result<()> {
                     ResetColor
                 )
             };
-            line(0, Color::Cyan, &heading(args, &rows))?;
-            let visible = usize::from(height.saturating_sub(10).max(1));
+            let mode = if alerts { "  ALERTS ONLY" } else { "" };
+            line(0, Color::Cyan, &format!("{}{mode}", heading(args, &all)))?;
+            let visible = if logs.is_some() {
+                1
+            } else {
+                usize::from(height.saturating_sub(10).max(1))
+            };
             let offset = (selected + 1).saturating_sub(visible);
             for (i, row) in rows.iter().enumerate().skip(offset).take(visible) {
                 let marker = if i == selected { ">" } else { " " };
@@ -189,14 +220,33 @@ fn interactive(args: &DashboardArgs) -> io::Result<()> {
                     &format!("{marker} {}", row.label),
                 )?;
             }
-            if let Some(row) = rows.get(selected) {
+            if let Some(view) = &logs {
+                line(3, Color::Cyan, &view.status)?;
+                let skip = view
+                    .lines
+                    .len()
+                    .saturating_sub(height.saturating_sub(5) as usize);
+                for (i, text) in view.lines.iter().skip(skip).enumerate() {
+                    line((4 + i) as u16, Color::White, text)?;
+                }
+            } else if let Some(message) = &log_error {
+                line(4, Color::Red, message)?;
+            } else if let Some(row) = rows.get(selected) {
                 for (i, detail) in row.details.iter().enumerate() {
                     line((visible + i + 3) as u16, Color::Cyan, detail)?;
                 }
             } else if let Some(e) = &error {
                 line(2, Color::Red, e)?;
             } else if task.is_none() {
-                line(2, Color::White, "No deployments recorded")?;
+                line(
+                    2,
+                    Color::White,
+                    if alerts {
+                        "No matching alerts"
+                    } else {
+                        "No matching deployments"
+                    },
+                )?;
             }
             let activity = if task.is_some() {
                 "Refreshing..."
@@ -206,7 +256,10 @@ fn interactive(args: &DashboardArgs) -> io::Result<()> {
             line(
                 height.saturating_sub(1),
                 Color::Green,
-                &format!("Up/Down select   r refresh   q quit   {activity}"),
+                &format!(
+                    "↑↓ select  a alerts  {}r refresh  q quit  {activity}",
+                    if args.offline { "" } else { "l logs  " }
+                ),
             )?;
             out.flush()?;
             redraw = false;
@@ -215,10 +268,25 @@ fn interactive(args: &DashboardArgs) -> io::Result<()> {
             match event::read()? {
                 Event::Resize(_, _) => redraw = true,
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    log_error = None;
                     match key.code {
                         KeyCode::Esc | KeyCode::Char('q') => return Ok(()),
                         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                             return Ok(())
+                        }
+                        KeyCode::Char('a') => {
+                            alerts = !alerts;
+                            selected = 0;
+                        }
+                        KeyCode::Char('l') if !args.offline => {
+                            if stream.take().is_none() {
+                                if let Some(t) = target {
+                                    match LogStream::open(t.clone()) {
+                                        Ok(s) => stream = Some(s),
+                                        Err(e) => log_error = Some(display_safe(&e.to_string())),
+                                    }
+                                }
+                            }
                         }
                         KeyCode::Char('r') => next = Instant::now(),
                         KeyCode::Char('j') | KeyCode::Down => {
@@ -237,7 +305,10 @@ fn interactive(args: &DashboardArgs) -> io::Result<()> {
 
 pub fn execute(args: &DashboardArgs) -> i32 {
     let result = if args.once || !io::stdout().is_terminal() || !io::stdin().is_terminal() {
-        snapshot(args).map(|rows| {
+        snapshot(args).map(|mut rows| {
+            if args.alerts {
+                rows.retain(|row| row.alert);
+            }
             println!("{}", heading(args, &rows));
             for row in rows {
                 println!("{} {}", if row.alert { "!" } else { " " }, row.label);

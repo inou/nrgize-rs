@@ -7,6 +7,7 @@ pub mod state;
 pub mod steps;
 pub mod transfer;
 pub mod util;
+mod verification;
 
 use crate::engine::context::SharedCtx;
 use rhai::Engine;
@@ -21,5 +22,6 @@ pub fn register_builtins(engine: &mut Engine, ctx: SharedCtx) {
     probe::register(engine, ctx.clone());
     state::register(engine, ctx.clone());
     crate::engine::releases::register(engine, ctx.clone());
+    verification::register(engine, ctx.clone());
     util::register(engine, ctx);
 }

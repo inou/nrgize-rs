@@ -143,6 +143,33 @@ nrg run rollback v1
 
 This checks that `releases/v1` exists, switches `current`, then runs `activate` and `health`. It does not rebuild or migrate. Choose a known good release. A failed build can leave an incomplete directory that also passes the existence check. nrg never guesses which release is safe, so you always give the version.
 
+## Systemd
+
+Point an existing Linux service at the stable symlink, for example with `WorkingDirectory=/srv/shop/current` and `ExecStart=/srv/shop/current/bin/shop`. Give the SSH account permission to write the release root and manage that unit. Use a dedicated unit, as a failed first activation stops it.
+
+```rhai
+import "std/systemd" as sd;
+
+fn ship(version) {
+    sd::deploy("web1", "/srv/shop", version, "shop.service", #{
+        prepare: "cp -R /srv/staged/shop/. .",
+        sudo: true,
+        health: "curl -fsS --retry 5 --retry-connrefused --max-time 3 http://127.0.0.1:8080/up",
+        keep: 3
+    });
+}
+
+fn back(version) {
+    sd::rollback("web1", "/srv/shop", version, "shop.service", #{
+        sudo: true, health: "curl -fsS --retry 5 --retry-connrefused --max-time 3 http://127.0.0.1:8080/up"
+    });
+}
+```
+
+By default the SSH account runs `systemctl` on the system manager. Choose `user: true` for the user manager or `sudo: true` for noninteractive `sudo -n` on the system manager. You can pass `prepare`, `build`, `migrate`, `keep`, `env` and `timeout_secs` as for directory releases. Configure the service process environment in the unit. The hook environment only applies to the deployment commands.
+
+Each switch restarts the unit and requires `systemctl is-active` to succeed. Add a readiness check with retries if the app needs time to start. A failure switches back, restarts and checks the previous release when one exists. A restart can briefly interrupt traffic. Unit provisioning, enablement and migration reversal remain operator responsibilities.
+
 ## Several hosts
 
 Loop over a host list in your own function:

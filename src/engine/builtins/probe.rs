@@ -29,7 +29,7 @@ use std::sync::Arc;
 /// stale value regardless of what (if anything) this run's own script configured is exactly
 /// the "runtime choice leaks across runs" bug; `session` is fresh (empty)
 /// every run, so a script that never calls `set_runtime()` always probes with the true default.
-fn runtime_cmd(ctx: &RunCtx, host: &str) -> String {
+pub(crate) fn runtime_cmd(ctx: &RunCtx, host: &str) -> String {
     let session = ctx.session.lock().unwrap();
     session
         .get(&format!("nrg.runtime.host.{host}"))

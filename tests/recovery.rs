@@ -19,6 +19,8 @@ case "$cmd" in
   *"docker images 'app'"*) printf 'v1|2025\nv2|2026\nv0|2024\n' ;;
   *"inspect"*'State.Health'*)
     case "$cmd" in
+      *"'podman' inspect"*"'app-web'") echo 'No such object: absent' >&2; exit 1 ;;
+      *"'podman' inspect"*"'app-web-v3-13001'") cat orphan || { echo 'No such object: stale' >&2; exit 1; } ;;
       *"'app-web'") cat inspect ;;
       *) echo 'No such object: stale' >&2; exit 1 ;;
     esac ;;
@@ -39,6 +41,15 @@ case "$cmd" in
     if test "$host" = web1; then sleep 0.1; exit 11; fi
     sleep 0.3 ;;
   "measure") cat "reading-$host" || exit 1 ;;
+  "check-window"|"measure-series")
+    n=$(grep -c "^$host $cmd$" trace)
+    v=$(sed -n "${n}p" "$cmd-$host")
+    case "$v" in
+      hang) sleep 20 ;;
+      fail) exit 1 ;;
+      "") exit 66 ;;
+      *) echo "$v" ;;
+    esac ;;
   *"canary-fail"*) exit 13 ;;
 esac
 exit 0
@@ -578,6 +589,15 @@ fn v050_snapshots_and_dashboard_work_offline() {
 #[test]
 fn validates_options_and_fails_closed_for_invalid_measurements() {
     for cfg in [
+        "verification:#{duration:0,interval:1,command:\"check\"}",
+        "verification:#{duration:10,interval:0,command:\"check\"}",
+        "verification:#{duration:3,interval:4,command:\"check\"}",
+        "verification:#{duration:10,interval:5,failures:3,command:\"check\"}",
+        "verification:#{duration:10,interval:1,failures:0,command:\"check\"}",
+        "verification:#{duration:10,interval:1,command:\"   \"}",
+        "verification:#{duration:10,interval:1,command:\"check\",typo:1}",
+        "metric:#{command:\"measure\",max:1,failures:2}",
+        "metric:#{command:\"measure\",max:1,failures:0}",
         "parallelism:0",
         "parallelism:33",
         "metric:#{command:\"measure\"}",
@@ -713,4 +733,318 @@ fn webhook_covers_success_and_failure_without_leaking_secret_or_breaking_deploy(
         assert!(!String::from_utf8_lossy(&result.stderr).contains("private-hook"));
     }
     assert!(!p.read(".energize/state.json").contains("private-hook"));
+}
+
+const WINDOW: &str = r#"import "std/deploy" as d;
+    fn ship() {
+        d::deploy(["web1","web2"],"app:v3","app",#{
+            skip_build:true,skip_push:true,canary:1,
+            verification:#{duration:3,interval:1,failures:2,command:"check-window"}
+        });
+    }"#;
+
+#[test]
+fn verification_waits_for_the_fleet_resets_streaks_and_precedes_cleanup() {
+    let p = Project::new(WINDOW);
+    p.write("check-window-web1", "fail\nok\nfail\n");
+    p.write("check-window-web2", "ok\nfail\nok\n");
+    let start = std::time::Instant::now();
+    p.cmd(&["run", "ship"]).assert().success();
+    assert!(start.elapsed() >= std::time::Duration::from_secs(3));
+    let calls = p.read("trace");
+    assert_eq!(calls.matches("check-window").count(), 6);
+    assert!(calls.find("web2 docker run -d").unwrap() < calls.find("check-window").unwrap());
+    assert!(calls.rfind("check-window").unwrap() < calls.find("docker rename").unwrap());
+    assert!(!p.read(".energize/state.json").contains("check-window"));
+    assert_eq!(p.state()["app.image"], "app:v3");
+}
+
+#[test]
+fn verification_failure_reverts_the_canary_and_last_batch() {
+    let p = Project::new(WINDOW);
+    p.seed(false);
+    p.write("check-window-web1", "ok\nfail\nfail\n");
+    p.write("check-window-web2", "ok\nok\nok\n");
+    p.cmd(&["run", "ship"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("Verification failed on web1"));
+    let trace = p.read("trace");
+    for h in ["web1", "web2"] {
+        assert!(trace.contains(&format!("{h} docker rm -f 'app-web-v3-")));
+        assert!(p.state()[format!("app.transition.{h}")].is_null());
+    }
+    assert_eq!(p.state()["app.image"], "app:v2");
+    assert!(!trace.contains("docker rename"));
+}
+
+#[test]
+fn verification_timeout_aborts_and_dry_run_never_executes_or_waits() {
+    let p = Project::new(
+        &WINDOW
+            .replace("duration:3", "duration:1")
+            .replace("failures:2", "failures:1"),
+    );
+    let o = p
+        .cmd(&["run", "ship", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&o.stdout)
+            .matches("check-window")
+            .count(),
+        2
+    );
+    assert!(!p.read("calls").contains("check-window"));
+    p.write("check-window-web1", "hang\n");
+    let start = std::time::Instant::now();
+    p.cmd(&["run", "ship"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("Verification"));
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    assert!(p.state()["app.image"].is_null());
+    assert!(p.read("trace").contains("docker rm -f 'app-web-v3-"));
+}
+
+#[test]
+fn metric_failures_must_be_consecutive_and_per_host() {
+    let p = Project::new(
+        r#"import "std/deploy" as d;
+        d::deploy(["web1","web2"],"app:v3","app",#{skip_build:true,skip_push:true,
+        metric:#{command:"measure-series",samples:3,failures:2,max:0.1}});"#,
+    );
+    p.write("measure-series-web1", "1\n0\n1\n");
+    p.write("measure-series-web2", "0\n1\n0\n");
+    p.cmd(&["exec"]).assert().success();
+    let history: Value = serde_json::from_str(p.state()["app.history"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        history["entries"][0]["metrics"]["web1"],
+        json!([1.0, 0.0, 1.0])
+    );
+    p.write("trace", "");
+    p.write("measure-series-web2", "1\n1\n0\n");
+    p.cmd(&["exec"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "Metric outside allowed range on web2",
+        ));
+    assert_eq!(p.read("trace").matches("web2 measure-series").count(), 2);
+}
+
+#[test]
+fn reconcile_checks_candidate_runtime_even_when_old_release_is_healthy() {
+    let p = Project::new("");
+    p.seed(false);
+    let mut data = p.state();
+    let key = "app.transition.web1";
+    let mut t = json!({"runtime":"podman","old_target":"localhost:13000","new_name":"app-web-v3-13001","new_port":13001,"image":"app:v3"});
+    data[key] = json!(t.to_string());
+    p.write(
+        ".energize/state.json",
+        &json!({"version":1,"data":data}).to_string(),
+    );
+    p.write("orphan", &p.read("inspect").replace("v2", "v3"));
+    let args = ["reconcile", "app", "--apply"];
+    p.cmd(&args).assert().failure();
+    assert!(p.state()[key].is_string());
+    assert!(p.read("trace").contains("'podman' inspect"));
+    t["runtime"] = json!("unsafe runtime");
+    data[key] = json!(t.to_string());
+    p.write(
+        ".energize/state.json",
+        &json!({"version":1,"data":data}).to_string(),
+    );
+    p.cmd(&args).assert().failure();
+    assert!(!p.read("trace").contains("unsafe runtime"));
+    t["runtime"] = json!("podman");
+    data[key] = json!(t.to_string());
+    p.write(
+        ".energize/state.json",
+        &json!({"version":1,"data":data}).to_string(),
+    );
+    fs::remove_file(p.0.path().join("orphan")).unwrap();
+    p.cmd(&args).assert().success();
+    assert!(p.state()[key].is_null());
+}
+
+#[test]
+fn retry_verifies_committed_batches_and_only_switches_remaining_hosts() {
+    let source = r#"import "std/deploy" as d;
+      fn ship() { d::deploy(["web1","web2"],"app:v2","app",#{
+        skip_build:true,skip_push:true,resume_id:"build-938",batch_size:1,
+        metric:#{command:"measure",max:0.1}
+      }); }"#;
+    let p = Project::new(source);
+    p.write("reading-web1", "0");
+    p.write("reading-web2", "1");
+    let run = ["run", "ship"];
+    p.cmd(&run)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "Metric outside allowed range on web2",
+        ));
+    assert_eq!(p.state()["app.target.web1"], "localhost:13000");
+    assert!(p.state()["app.target.web2"].is_null());
+    p.write(
+        "inspect",
+        r#"true|healthy|app:v2|{"3000/tcp":[{"HostIp":"127.0.0.1","HostPort":"13000"}]}"#,
+    );
+    p.write("route",r#"{"@id":"app","handle":[{"handler":"reverse_proxy","upstreams":[{"dial":"localhost:13000"}]}]}"#);
+    p.write("reading-web2", "0");
+    p.write("trace", "");
+    for changed in [
+        source.replace("app:v2", "app:v3"),
+        source.replace("batch_size:1", "batch_size:1,domain:\"different\""),
+        source.replace("batch_size:1", "batch_size:1,runtimes:#{web1:\"podman\"}"),
+    ] {
+        p.write("Energize.rhai", &changed);
+        p.cmd(&run).assert().failure();
+    }
+    p.write("Energize.rhai", source);
+    let route = p.read("route");
+    p.write("route", &route.replace("13000", "13001"));
+    p.cmd(&run)
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains(
+            "Cannot verify deployment checkpoint",
+        ));
+    assert!(!p.read("trace").contains("docker run"));
+    p.write("route", &route);
+    p.cmd(&run).assert().success();
+    let trace = p.read("trace");
+    assert!(!trace.contains("web1 docker pull"));
+    assert!(trace.contains("web2 docker run -d"));
+    assert_eq!(p.state()["app.target.web2"], "localhost:13000");
+    p.write("trace", "");
+    p.cmd(&run).assert().success();
+    assert!(!p.read("trace").contains("docker run"));
+    assert!(!p.read("trace").contains("docker pull"));
+}
+
+#[test]
+fn diff_compares_retained_releases_without_disclosing_private_configuration() {
+    let p = Project::new(
+        r#"import "std/deploy" as d;
+        fn ship(tag) { d::deploy(["web1"],"app:"+tag,"app",#{skip_build:true,skip_push:true,
+                envs:#{PRIVATE_KEY:"never-show-"+tag}, pre_deploy_cmd:"hidden-command-"+tag}); }"#,
+    );
+    for v in ["v1", "v2"] {
+        p.cmd(&["run", "ship", v]).assert().success();
+    }
+    let out = p.cmd(&["diff", "app", "--json"]).output().unwrap();
+    assert!(out.status.success());
+    let diff: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        diff["changes"]["image"],
+        json!({"from":"app:v1","to":"app:v2"})
+    );
+    assert_eq!(diff["changed_config"], json!(["envs", "pre_deploy_cmd"]));
+    let text = diff.to_string();
+    for hidden in ["PRIVATE_KEY", "never-show", "hidden-command"] {
+        assert!(!text.contains(hidden));
+    }
+    p.cmd(&["diff", "app", "v2", "#1"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("#2 → #1"));
+    p.cmd(&["diff", "app", "#55"]).assert().failure();
+    p.cmd(&["diff", "app", "--dest", "staging"])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn runtime_change_keeps_old_engine_in_journal_until_verified_absent() {
+    let p = Project::new(
+        r#"import "std/deploy" as d;
+        d::deploy(["web1"], "app:v3","app",#{skip_build:true,skip_push:true});"#,
+    );
+    p.seed(false);
+    let mut data = p.state();
+    data["app.runtime.cmd"] = json!("podman");
+    p.write(
+        ".energize/state.json",
+        &json!({"version":1,"data":data}).to_string(),
+    );
+    p.cmd(&["exec"]).assert().success();
+    let transition: Value =
+        serde_json::from_str(p.state()["app.transition.web1"].as_str().unwrap()).unwrap();
+    assert_eq!(transition["previous_runtime"], "podman");
+    assert_eq!(transition["runtime"], "docker");
+    p.write("inspect", &p.read("inspect").replace("v2", "v3"));
+    let ssh = p.read("ssh");
+    p.write(
+        "ssh",
+        &ssh.replace("echo 'No such object: absent' >&2; exit 1", "cat inspect"),
+    );
+    let args = ["reconcile", "app", "--apply"];
+    p.cmd(&args).assert().failure();
+    assert!(p.state()["app.transition.web1"].is_string());
+    p.write("ssh", &ssh);
+    p.cmd(&args).assert().success();
+    assert!(p.state()["app.transition.web1"].is_null());
+}
+
+#[test]
+fn interrupted_window_releases_locks_and_compensates_without_waiting_for_next_poll() {
+    use std::{
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let p = Project::new(&WINDOW.replace(
+        "duration:3,interval:1,failures:2",
+        "duration:60,interval:30",
+    ));
+    p.write("check-window-web1", "ok\n");
+    p.write("check-window-web2", "ok\n");
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_nrg"))
+        .args(["run", "ship"])
+        .current_dir(p.0.path())
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                p.0.path().display(),
+                std::env::var("PATH").unwrap()
+            ),
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let wait = |child: &mut std::process::Child, ready: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !ready() && child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(10) {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("deployment did not reach expected state");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    wait(&mut child, &|| {
+        fs::read_to_string(p.0.path().join("trace"))
+            .unwrap_or_default()
+            .contains("web2 check-window")
+    });
+    assert!(child.try_wait().unwrap().is_none());
+    std::thread::sleep(Duration::from_millis(100));
+    unsafe {
+        assert_eq!(libc::kill(child.id() as i32, libc::SIGTERM), 0);
+    }
+    wait(&mut child, &|| false);
+    assert!(!child.wait().unwrap().success());
+    let trace = p.read("trace");
+    for h in ["web1", "web2"] {
+        assert!(trace.contains(&format!("{h} docker rm -f 'app-web-v3-")));
+        assert!(trace.contains(&format!("{h} if [ \"$(cat ")));
+        assert!(p.state()[format!("app.transition.{h}")].is_null());
+    }
+    assert!(p.state()["app.image"].is_null());
 }

@@ -1,3 +1,43 @@
+// Opt-in partial commits. A retry skips only the hosts whose snapshot and
+// live route still agree. Acquire all host locks before looking at progress.
+private fn deploy_batches(hosts, image, service, cfg, config) {
+    let id = cfg.remove("resume_id");
+    let size = if cfg.contains("batch_size") { cfg.batch_size } else { 1 };
+    let first = if cfg.contains("canary") && cfg.canary > 0 { cfg.canary } else { size };
+    cfg.canary = 0;
+    cfg.skip_lock = true;
+    let locks = hosts;
+    locks.sort();
+    let dir = "/tmp/nrg-deploy-lock-" + service;
+    let held = [];
+    try {
+        for h in locks {
+            acquire_deploy_lock(h, dir, service);
+            held.push(h);
+        }
+        let done = verified_checkpoints(service, hosts, id, image, config);
+        for h in done { print("  [" + h + "] verified checkpoint, skipping"); }
+        let pending = hosts.filter(|h| !done.contains(h));
+        let offset = 0;
+        while offset < pending.len() {
+            let count = if done.is_empty() && offset == 0 { first } else { size };
+            let batch = pending.extract(offset, count);
+            deploy_inner(batch, image, service, cfg, false, id);
+            for h in batch {
+                if has_state(service + ".transition." + h) {
+                    throw "Cleanup incomplete on " + h + ". Reconcile before resuming.";
+                }
+            }
+            offset += batch.len();
+            if offset < pending.len() && cfg.contains("batch_pause") { sleep(cfg.batch_pause); }
+        }
+    } catch (e) {
+        for h in held { release_deploy_lock(h, dir, service); }
+        throw e;
+    }
+    for h in held { release_deploy_lock(h, dir, service); }
+}
+
 private fn batch_gate(hosts, cfg, more) {
     if cfg.contains("batch_check") && cfg.batch_check != "" {
         for host in hosts {
@@ -9,7 +49,9 @@ private fn batch_gate(hosts, cfg, more) {
     if cfg.contains("metric") {
         let m = cfg.metric;
         let samples = if m.contains("samples") { m.samples } else { 1 };
-        for h in hosts { readings[h] = []; }
+        let limit = if m.contains("failures") { m.failures } else { 1 };
+        let streaks = #{};
+        for h in hosts { readings[h] = []; streaks[h] = 0; }
         for i in 0..samples {
             if i > 0 && m.contains("interval") { sleep(m.interval); }
             for h in hosts {
@@ -22,7 +64,13 @@ private fn batch_gate(hosts, cfg, more) {
                 try { value = parse_float(raw); } catch { throw "Invalid metric on " + h; }
                 if !value.is_finite() { throw "Invalid metric on " + h; }
                 if (m.contains("min") && value < m.min) || (m.contains("max") && value > m.max) {
-                    throw "Metric outside allowed range on " + h + " (" + value + ")";
+                    streaks[h] += 1;
+                    if streaks[h] >= limit {
+                        throw "Metric outside allowed range on " + h + " (" + value + ")";
+                    }
+                    print("[warn] Metric outside allowed range on " + h + " (" + streaks[h] + "/" + limit + ")");
+                } else {
+                    streaks[h] = 0;
                 }
                 readings[h].push(value);
             }
@@ -194,7 +242,10 @@ private fn deploy_one_host(host, image, service, cfg) {
             session_set(unrestored_key, "0");
         }
     });
-    state_set(service + ".transition." + host, to_json(#{runtime: host_runtime(host), old_target: old_target, new_name: new_name, new_port: new_host_port, image: image}));
+    let transition = #{runtime: host_runtime(host), old_target: old_target, new_name: new_name, new_port: new_host_port, image: image};
+    let changed_runtime = has_state(service + ".target." + host) && cfg.former[host] != transition.runtime;
+    if changed_runtime { transition.previous_runtime = cfg.former[host]; }
+    state_set(service + ".transition." + host, to_json(transition));
     let r = docker::docker_run(host, image, new_name, #{
         ports: pmap,
         envs: envs,
@@ -266,5 +317,5 @@ private fn deploy_one_host(host, image, service, cfg) {
     //     pass retires it. We intentionally do NOT touch `canonical` here, and we do
     //     NOT persist the new port here (that happens post-commit, so a mid-fleet
     //     failure can't leave a stale port that corrupts the next deploy's old_target).
-    #{ host: host, new_name: new_name, new_port: new_host_port }
+    #{ host: host, new_name: new_name, new_port: new_host_port, changed_runtime: changed_runtime }
 }

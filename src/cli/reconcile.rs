@@ -4,8 +4,7 @@ use super::status::{self, ProbeResult};
 use crate::engine::{
     releases::History,
     remote_lock::RemoteLock,
-    runner::{CommandRunner, RealRunner},
-    secret::posix_quote,
+    runner::RealRunner,
     state::{self, StateStore},
 };
 use std::sync::Arc;
@@ -25,6 +24,8 @@ pub struct ReconcileArgs {
 
 #[derive(serde::Deserialize)]
 struct Transition {
+    runtime: Option<String>,
+    previous_runtime: Option<String>,
     new_name: String,
     new_port: u16,
     old_target: String,
@@ -92,14 +93,36 @@ fn reconcile(args: &ReconcileArgs) -> Result<(), String> {
             let restored =
                 report.target.as_ref() == Some(&t.old_target) && t.old_target != new_target;
             verified &= name_ok && (committed || restored);
-            for name in [&t.new_name, &format!("{service}-web-old")] {
-                let (probe, _, _) = status::probe_container(&*runner, &host, &report.runtime, name);
-                if !matches!(probe, ProbeResult::NotDeployed) {
-                    println!(
-                        "  Inspect {} before clearing the transition",
-                        super::audit::display_safe(name)
-                    );
-                    verified = false;
+            // The route may have reverted to a healthy release on a different
+            // runtime. Its absence check cannot prove the candidate was removed.
+            let mut runtimes = vec![report.runtime.as_str()];
+            for cmd in [t.runtime.as_deref(), t.previous_runtime.as_deref()]
+                .into_iter()
+                .flatten()
+            {
+                if !crate::engine::releases::valid_runtime(cmd) {
+                    return Err(format!("Invalid transition runtime for {host}"));
+                }
+                if !runtimes.contains(&cmd) {
+                    runtimes.push(cmd);
+                }
+            }
+            for runtime in runtimes {
+                let old = format!("{service}-web-old");
+                let canonical = format!("{service}-web");
+                let mut names = vec![&t.new_name, &old];
+                if runtime != report.runtime {
+                    names.push(&canonical);
+                }
+                for name in names {
+                    let (probe, _, _) = status::probe_container(&*runner, &host, runtime, name);
+                    if !matches!(probe, ProbeResult::NotDeployed) {
+                        println!(
+                            "  Inspect {} with {runtime} before clearing the transition",
+                            super::audit::display_safe(name)
+                        );
+                        verified = false;
+                    }
                 }
             }
             if verified {
@@ -108,19 +131,7 @@ fn reconcile(args: &ReconcileArgs) -> Result<(), String> {
                     .get(&host)
                     .and_then(|h| history.find(h.current))
                     .ok_or("Missing release snapshot")?;
-                let config: serde_json::Value =
-                    serde_json::from_str(&release.config).map_err(|_| "Invalid saved config")?;
-                let path = config["health_path"].as_str().unwrap_or("/up");
-                let target = report.target.as_deref().ok_or("Missing target")?;
-                if !path.starts_with('/') {
-                    return Err("Invalid health path".into());
-                }
-                let cmd = format!(
-                    "curl --max-time 10 -s -o /dev/null -w '%{{http_code}}' {}",
-                    posix_quote(&format!("http://{target}{path}"))
-                );
-                let out = runner.run_ssh(&host, &cmd);
-                verified = out.exit_code == 0 && out.stdout.trim() == "200";
+                verified = crate::engine::live::health_check(&report, release, &*runner)?;
                 if !verified {
                     println!(
                         "  Health probe failed on {}",

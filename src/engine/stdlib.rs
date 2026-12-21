@@ -24,6 +24,7 @@ const DEPLOY: &str = concat!(
 const EMBEDDED: &[(&str, &str)] = &[
     ("contracts", include_str!("../../lib/contracts.rhai")),
     ("release", include_str!("../../lib/release.rhai")),
+    ("systemd", include_str!("../../lib/systemd.rhai")),
     (
         "release_recipes",
         include_str!("../../lib/release_recipes.rhai"),

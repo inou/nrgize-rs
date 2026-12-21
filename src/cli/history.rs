@@ -40,7 +40,7 @@ pub fn execute(args: &HistoryArgs) -> i32 {
             rows.push(serde_json::json!({
                 "id": r.id, "version": r.version, "image": r.image, "deployed_at": r.deployed_at,
                 "hosts": r.hosts, "current_hosts": active, "previous_hosts": previous, "runtime": r.runtime,
-                "schema_probe": r.migration.is_some(), "operation":operation, "runtimes": r.runtimes,
+                "resume_id": r.resume_id, "schema_probe": r.migration.is_some(), "operation":operation, "runtimes": r.runtimes,
                 "targets": r.targets, "metrics":r.metrics, "parallelism":r.parallelism
             }));
         } else {

@@ -98,7 +98,12 @@ pub fn execute(args: &LogsArgs) -> i32 {
 
 /// Build the remote `docker logs` (or configured runtime) invocation. One templated string per
 /// host, not per-host-specific — the same command runs against each host's own container.
-fn build_remote_cmd(container_cmd: &str, container: &str, follow: bool, lines: u32) -> String {
+pub(super) fn build_remote_cmd(
+    container_cmd: &str,
+    container: &str,
+    follow: bool,
+    lines: u32,
+) -> String {
     let tail = if lines == 0 {
         "all".to_string()
     } else {
@@ -122,7 +127,7 @@ fn build_remote_cmd(container_cmd: &str, container: &str, follow: bool, lines: u
 /// against our own limited `~/.ssh/config` parser — so ssh's own config handling applies in full
 /// (Port, IdentityFile, ProxyJump, etc.), matching a plain `ssh <alias>`. Split out from
 /// `stream_host` so the exact args are unit-testable.
-fn ssh_stream_command(target: &str, remote_cmd: &str) -> Command {
+pub(super) fn ssh_stream_command(target: &str, remote_cmd: &str) -> Command {
     let mut cmd = Command::new("ssh");
     cmd.args(["-o", "BatchMode=yes"])
         .arg("-o")

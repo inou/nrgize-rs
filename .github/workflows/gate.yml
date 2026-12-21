@@ -41,7 +41,13 @@ jobs:
       # should actually exercise the credential pipeline).
       - name: Install external test tools
         run: |
-          if [ "${{ runner.os }}" = "macOS" ]; then brew install age caddy rsync; else sudo apt-get update && sudo apt-get install -y age caddy rsync; fi
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            brew install age caddy rsync
+          else
+            sudo apt-get update
+            sudo apt-get install -y age caddy rsync busybox-static openssh-server netcat-openbsd
+            sudo install -d -m 0755 /run/sshd
+          fi
 
       - name: Build
         run: cargo build --all-targets --locked
@@ -53,6 +59,15 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Test
         run: cargo test --all-targets --locked --no-fail-fast
+      - name: Exercise dashboard keyboard controls and log cleanup
+        if: runner.os == 'Linux'
+        run: python3 tests/dashboard_pty.py
+      - name: Verify two-host recovery with OpenSSH, Docker and Caddy
+        if: runner.os == 'Linux'
+        timeout-minutes: 8
+        env:
+          NRG_TEST_SSHD_SUDO: '1'
+        run: python3 tests/fleet_e2e.py
       - name: Audit fault regressions
         run: python3 tests/audit_regressions.py "$PWD"
       - name: Real age and Caddy regressions

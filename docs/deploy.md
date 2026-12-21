@@ -104,7 +104,8 @@ If you skip `nrg setup` and Docker is already there, `deploy()` still boots Cadd
    - Switch Caddy to the new container.
    - Leave the old container running.
 8. Run any configured batch check and [metric checks](#metric-checks) after each batch, including the last.
-9. When every batch has passed, save the new version in `.energize/state.json`. Then, on each host, rename the new container to `shop-web`, stop and remove the old one, and release the lock.
+9. Run the optional [final verification window](#final-verification) with all old backends available.
+10. When every check has passed, save the new version in `.energize/state.json`. Then, on each host, rename the new container to `shop-web`, stop and remove the old one, and release the lock.
 
 Here is one host:
 
@@ -193,6 +194,8 @@ Put these in the map you pass as the fourth argument to `deploy()`. Every key is
 | `parallelism` | `1` | Maximum concurrent host switches in a batch, from 1 through 32. |
 | `runtimes` | empty map | Override the remote runtime by SSH alias, for example `#{ web2: "podman" }`. Supports Docker, Podman and nerdctl. |
 | `metric` | none | Sample a number on each switched host. See [Metric checks](#metric-checks). |
+| `verification` | none | Check the routed application over a [bounded final window](#final-verification) before retiring old containers. |
+| `resume_id` | none | [Commit individual batches](#resumable-batches) and verify completed hosts on retry. |
 | `notify_webhook` | none | A webhook URL supplied as a `Secret` for deploy and rollback events. |
 | `batch_pause` | `0` | Seconds to wait between successful batches. |
 | `batch_check` | none | Trusted shell command run on every host in each completed batch. Failure unwinds the whole rollout. |
@@ -242,11 +245,55 @@ fn ship(tag) {
 
 Each wave finishes before the next wave starts. A failed worker stops later waves. All workers finish before the fleet begins undoing its changes. Batch checks run after switching the whole batch, including the last batch. Metric sampling follows `batch_check` and precedes `batch_pause`. The old containers stay available until every batch passes.
 
-Choose a trusted SSH command that prints a single finite number for the newly routed application. Supply at least one inclusive threshold, `min` or `max`. The default is one sample and no wait. Set `samples` to 1–100 and `interval` to a nonnegative number of seconds between rounds. An unavailable command, invalid reading or breached threshold initiates the same fleet unwind as a failed health check. Automatic migration undo still needs its separate configuration. Dry runs plan the command without sampling. Monitoring ends at commit. Successful readings appear in history, so use non-sensitive metrics.
+Choose a trusted SSH command that prints a single finite number for the newly routed application. Supply at least one inclusive threshold, `min` or `max`. The default is one sample and no wait. Set `samples` to 1–100 and `interval` to a nonnegative number of seconds between rounds. A threshold breach triggers rollback on the first failure by default. To tolerate intermittent spikes, set `metric.failures` between 1 and `samples`. Each good reading resets the consecutive breach count on that host. An unavailable command, nonzero exit or invalid reading aborts immediately. History includes all valid readings from committed batches, including tolerated spikes. Automatic migration undo still needs its separate configuration. Dry runs plan the command without sampling. Monitoring ends at commit. Successful readings appear in history, so use non-sensitive metrics.
 
 The `runtimes` map uses the exact host names passed to the deploy. Unlisted hosts use the selected default. Continue supplying the same map for forward deploys. The CLI uses the recorded runtime for each host on rollback, reconciliation, status, logs, app exec and removal. A rollback uses the runtime currently managing each host’s active container. It defaults to a sequential rollout and does not replay the previous release’s metric command.
 
 For notifications, supply `notify_webhook` or set `NRG_SECRET_DEPLOY_WEBHOOK` in the environment. The environment also covers CLI rollbacks. The webhook receives one JSON POST after a deploy or rollback with `operation`, `status`, `service`, `image`, `hosts` and `destination`. Delivery is best effort. A failure to notify leaves the deployment result unchanged. Interrupts and process termination can prevent delivery. A dry run records a redacted plan only.
+
+## Final verification
+
+If a problem appears only under real traffic, add a final check after the last batch. The previous containers and routes remain available for rollback throughout the window.
+
+```rhai
+import "std/deploy" as deploy;
+
+fn ship(tag) {
+    deploy::deploy(["web1", "web2"], "ghcr.io/acme/shop:" + tag, "shop", #{
+        skip_build: true, skip_push: true,
+        verification: #{
+            command: "/srv/shop/check-error-rate.sh",
+            duration: 180, interval: 15, failures: 3
+        }
+    });
+}
+```
+
+Install the trusted check command on each host. It must exit zero for a pass. In this example the first round starts immediately, then another starts every 15 seconds for 12 rounds total. Three consecutive nonzero exits on any one host trigger rollback. A success resets only that host’s count. Isolated failures below the limit are tolerated even at the end of the window.
+
+Use whole seconds with `1 <= interval <= duration <= 86400`. The default `failures` is 1 and cannot exceed the number of rounds. Allow enough time to check every host in sequence within each interval, including the last partial interval. The controller applies the shorter of the command timeout and remaining round time. A missed deadline, lost SSH connection (exit 255) or execution error aborts immediately. Use read-only checks with their own timeouts because ending an SSH connection cannot guarantee remote work stopped.
+
+A dry run plans one check per host and skips the wait. The command stays out of release history. Checks end when the deployment commits. There is no background process.
+
+## Resumable batches
+
+For a long rollout where successful batches should stay deployed after a later failure, supply a unique, nonsecret `resume_id` for one deployment. Rerun the same task and arguments to continue.
+
+```rhai
+import "std/deploy" as deploy;
+
+fn ship(tag) {
+    deploy::deploy(["web1", "web2", "web3"], "ghcr.io/acme/shop:" + tag, "shop", #{
+        skip_build: true, skip_push: true, resume_id: "build-" + tag,
+        canary: 1, batch_size: 2, parallelism: 2
+    });
+}
+```
+
+- Use a prebuilt immutable tag or pass a digest directly. Keep host locks enabled. Mutable `latest`, build, push, `pin_digest` and in-container migrations are incompatible with this mode. Run one-time migrations separately.
+- Each batch commits and cleans up independently. The default batch size in this mode is one host. The verification window, batch checks and deployment hooks apply to each batch. Use idempotent hooks. A failure unwinds the active batch only. Earlier batches remain live and can leave the fleet on mixed versions.
+- On retry, nrg checks the stored image, saved release configuration, current snapshot, runtime, running container, published port, Caddy route and HTTP health before skipping a completed host. Keep host order and settings stable. Use a new ID for different builds or rotated secret values. Secret references compare by name. History retention bounds how long checkpoints are available.
+- Inspect interrupted switches with `nrg reconcile shop`. After a hard stop, check for stale [deployment locks](safety.md) and resolve pending transitions before retrying. The controller never assumes an interrupted command succeeded. Check the completed fleet with `nrg status shop --check`.
 
 ## Database migrations
 

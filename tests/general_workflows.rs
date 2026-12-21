@@ -693,3 +693,71 @@ fn interrupt_during_lock_acquisition_still_cleans_the_owned_lock() {
     }
     assert!(!root.join("owned-lock").exists());
 }
+
+#[test]
+fn systemd_restarts_checks_and_recovers_directory_releases() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let path = ssh(root);
+    let app = root.join("app");
+    executable(
+        &root.join("bin/systemctl"),
+        r#"#!/bin/sh
+echo "$* $(readlink current)" >> events
+case "$*" in
+  *restart*) readlink current > running ;;
+  *is-active*) test "$(cat running)" = "$(readlink current)" ;;
+  *stop*) rm -f running ;;
+  *) exit 1 ;;
+esac
+"#,
+    );
+    let run = |op: &str, version: &str, unit: &str, health: &str| {
+        script(
+            root,
+            &format!(
+                r#"import "std/systemd" as sd;
+            sd::{op}("fixture", {}, "{version}", "{unit}", #{{
+                prepare:"touch installed", user:true, health:"{health}"
+            }});"#,
+                serde_json::to_string(&app).unwrap()
+            ),
+        );
+        nrg(root).env("PATH", &path).arg("exec").output().unwrap()
+    };
+    assert!(!run("deploy", "invalid", "bad;echo.service", "true")
+        .status
+        .success());
+    assert!(!root.join("ssh-argv").exists());
+    let unit = "shop@blue.service";
+    assert!(!run("deploy", "bad", unit, "false").status.success());
+    assert!(!app.join("running").exists());
+    for v in ["v1", "v2"] {
+        let out = run("deploy", v, unit, "test -f current/installed");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert!(!run(
+        "deploy",
+        "v3",
+        unit,
+        "test ! -f current/broken && ! readlink current | grep -q v3"
+    )
+    .status
+    .success());
+    let active = || {
+        fs::read_to_string(app.join("running"))
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    assert!(active().ends_with("/v2"));
+    assert!(run("rollback", "v1", unit, "true").status.success());
+    assert!(active().ends_with("/v1"));
+    let log = fs::read_to_string(app.join("events")).unwrap();
+    assert!(log.contains("--user --no-ask-password stop shop@blue.service"));
+    assert!(log.contains("is-active --quiet shop@blue.service"));
+}

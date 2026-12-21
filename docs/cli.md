@@ -33,6 +33,7 @@ nrg <command> --help  # list the flags of one command
 | [`nrg logs`](#nrg-logs) | Read a service's container logs from every host. |
 | [`nrg app exec`](#nrg-app-exec) | Run a command inside a live container. |
 | [`nrg validate`](#nrg-validate) | Check the selected task or script. |
+| [`nrg diff`](#nrg-diff) | Compare two retained release snapshots offline. |
 | [`nrg history`](#nrg-history) | List retained container releases. |
 | [`nrg reconcile`](#nrg-reconcile) | Inspect unfinished traffic switches. |
 | [`nrg rollback`](#nrg-rollback) | Go back to the previous image. |
@@ -480,10 +481,12 @@ What happens, in order:
 ## `nrg dashboard`
 
 ```sh
-nrg dashboard [service] [--offline] [--once] [--interval <seconds>]
+nrg dashboard [service] [--host <alias>] [--alerts] [--offline] [--once] [--interval <seconds>]
 ```
 
 The dashboard reads the same state and live probes as `nrg status`. Select a host with the arrow keys or **j** and **k** to see expected, previous and observed images, the runtime, published ports and Caddy route. **r** requests a refresh and **q** or Esc closes the dashboard. Pending transitions, mixed releases, failed probes and drift are highlighted.
+
+Limit probes with `--host web1`. A host filter also limits the hosts used to detect mixed versions. Use `--alerts` or press **a** to show only alerts. In live mode **l** opens or closes the selected container’s SSH log stream. Changing selection or quitting closes it. The view keeps the newest 100 lines in memory and escapes terminal controls. Application logs can contain sensitive data. Use `nrg logs` for noninteractive streaming.
 
 Refreshes start 10 seconds after the last poll finishes. Set `--interval` to 1–86400 seconds. `--offline` uses saved information only. `--once` prints a single plain-text snapshot. Redirected input or output also selects this mode. Use `nrg status --check --json` for automated decisions.
 
@@ -652,13 +655,25 @@ Without `-i`, the command runs to the end without a terminal, and its exit code 
 
 For a machine-readable plan, use `nrg run ship v42 --dry-run --json`. The same flags work on `exec` and `rollback`. Standard output contains a JSON object with `schema_version`, `status`, `execution_verified` and an ordered `actions` array. Each action includes its kind, optional host and redacted detail. Diagnostics go to standard error. Check the exit code before using a plan.
 
+## `nrg diff`
+
+```sh
+nrg diff shop
+nrg diff shop v41 v42
+nrg diff shop '#7' '#10' --json
+```
+
+Compare the two newest retained snapshots in the selected destination, or specify the starting snapshot and optionally the ending one. A version or full image selects its latest match. Use a quoted ID for an exact match. Each committed resumable batch has its own snapshot. A host missing from one snapshot appears as `null` on that side. This compares snapshot membership, which can differ from current fleet membership.
+
+The report includes changed image, version, operation, parallelism and per-host runtime, target and metric values. Configuration changes list section names only. Environment values, commands and migration details stay private. A successful comparison exits zero even when differences exist.
+
 ## `nrg history`
 
-`nrg history <service> [--json]` lists retained releases newest first in the selected destination. Each record has an ID, version, image, timestamp and participating hosts. New records also show whether a deploy or rollback produced the snapshot, which hosts use it as their previous release, and the per-host runtime, target and metric samples. JSON includes `parallelism`. Older records have limited metadata and default to the deploy label. Current hosts can differ after a partial rollout. The JSON report omits configuration and migration commands. Legacy state can only supply the last two images and may lack dates.
+`nrg history <service> [--json]` lists retained releases newest first in the selected destination. Each record has an ID, version, image, timestamp and participating hosts. New records also show whether a deploy or rollback produced the snapshot, which hosts use it as their previous release, and the per-host runtime, target and metric samples. JSON includes `parallelism` and the optional `resume_id`. Older records have limited metadata and default to the deploy label. Current hosts can differ after a partial rollout. The JSON report omits configuration and migration commands. Legacy state can only supply the last two images and may lack dates.
 
 ## `nrg reconcile`
 
-`nrg reconcile <service> [--host <host>] [--dry-run | --apply]` previews recovery by default. It checks the canonical container, image, published port and Caddy route. For pending transitions it also checks the candidate and old names and probes the saved health path. Inspect any leftover containers and resolve ambiguous routing manually before retrying.
+`nrg reconcile <service> [--host <host>] [--dry-run | --apply]` previews recovery by default. It checks the canonical container, image, published port and Caddy route. For pending transitions it also checks the candidate and old names and probes the saved health path. When runtimes differ, it checks both engines for leftover containers, including the canonical name on the inactive engine. An unreachable runtime keeps the journal pending. Inspect any leftover containers and resolve ambiguous routing manually before retrying.
 
 With `--apply`, nrg takes the state and remote deployment locks, repeats the checks and clears verified transition records together. If any selected host is uncertain it exits nonzero and preserves all records. It never removes containers or rewrites traffic routes.
 

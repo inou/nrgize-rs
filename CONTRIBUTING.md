@@ -33,9 +33,11 @@ cargo audit
 required external tool like Docker or `age` isn't available, to keep CI from silently losing
 coverage. If you're touching `scripts/install.sh`, also run `shellcheck -s sh scripts/install.sh`.
 
-## Local fleet test
+## Linux integration tests
 
-For changes to traffic switching or recovery, run `python3 tests/fleet_e2e.py` after `cargo build --locked` on an isolated Linux test machine. Use a private checkout with Docker, a static BusyBox including httpd, Caddy, OpenSSH client and server, netcat, curl and Python 3. Run as a user able to launch sshd in inetd mode and manage disposable local containers. The test uses private pipes for SSH, loopback HTTP listeners, two independently configured Caddy instances and a shared Docker daemon. Its adapter isolates container names and ports, uses local images and shortens the stop timeout. It checks both HTTP responses after a failed metric gate, a cleanup interruption, reconciliation and rollback.
+Run `python3 tests/dashboard_pty.py` against the debug binary with Python 3.11 or newer. It checks filtering, live logs and terminal restoration through a private SSH fixture. The shared GitHub Actions gate runs both Linux integration tests on pushes, pull requests and release tags.
+
+For changes to traffic switching or recovery, run `python3 tests/fleet_e2e.py` after `cargo build --locked` on an isolated Linux test machine. Use a private checkout with Docker, a static BusyBox including httpd, Caddy, OpenSSH client and server, netcat, curl and Python 3. Run as a user able to launch sshd in inetd mode and manage disposable local containers. The test uses private pipes for SSH, loopback HTTP listeners, two independently configured Caddy instances and a shared Docker daemon. Its adapter isolates container names and ports, uses local images and shortens the stop timeout. It checks both HTTP responses after failed metric and final verification gates, a cleanup interruption, reconciliation, rollback and a resumed deployment. The hosted runner uses `NRG_TEST_SSHD_SUDO=1` for the private sshd process. Local runs default to the current account.
 
 ## Tests
 

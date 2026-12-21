@@ -87,9 +87,9 @@ import "std/runtime" as rt;
 fn deploy(hosts, image, service, cfg) {
     try {
         if cfg.contains("runtimes") {
-            with_host_runtimes(cfg.runtimes, || deploy_inner(hosts, image, service, cfg, false));
+            with_host_runtimes(cfg.runtimes, || deploy_inner(hosts, image, service, cfg, false, ()));
         } else {
-            deploy_inner(hosts, image, service, cfg, false);
+            deploy_inner(hosts, image, service, cfg, false, ());
         }
     } catch (e) {
         notify::deployment(cfg, "deploy", "failed", service, image, hosts);
@@ -98,7 +98,7 @@ fn deploy(hosts, image, service, cfg) {
     notify::deployment(cfg, "deploy", "succeeded", service, state_get(service + ".image"), hosts);
 }
 
-private fn deploy_inner(hosts, image, service, cfg, is_rollback) {
+private fn deploy_inner(hosts, image, service, cfg, is_rollback, checkpoint) {
     // REFUSE to run nested inside an already-active transaction(). deploy() wraps its own transaction() around the rolling loop,
     // then runs POST-COMMIT cleanup (rename/stop/remove the old container) right after that
     // transaction returns Ok, treating the commit as final. But a nested transaction's
@@ -196,6 +196,48 @@ private fn deploy_inner(hosts, image, service, cfg, is_rollback) {
     // filled. Strictly opt-in (unset means "unchanged behavior, no tagged-image pruning at all"):
     // an operator must explicitly ask for this, since it's a destructive disk-freeing operation.
     let keep_images = if cfg.contains("keep_images") { cfg.keep_images } else { -1 };
+    let effective_cfg = #{
+        container_port: container_port,
+        envs: prepared.saved,
+        volumes: volumes,
+        health_path: health_path,
+        health_attempts: health_attempts,
+        health_interval: health_interval,
+        health_consecutive: health_consecutive,
+        health_timeout: health_timeout,
+        network: network,
+        domain: domain,
+        pre_deploy: pre_deploy,
+        pre_deploy_cmd: pre_deploy_cmd,
+        post_deploy_cmd: post_deploy_cmd,
+    };
+    // Unlike skip_build/skip_push/build_context/dockerfile/build_args/
+    // platform (all forced to build-nothing on rollback replay regardless, so persisting them
+    // would be meaningless), keep_images is a disk-hygiene behavior toggle a caller who set it
+    // once should keep getting on every replayed rollback — added ONLY when the caller actually
+    // set it (never the -1 "unset" sentinel): the sentinel doubles as an explicit-negative-value
+    // validation trigger above, so persisting it unconditionally would make EVERY future
+    // rollback() replay hit that same "negative cfg.keep_images" throw, permanently breaking
+    // rollback for any service that has ever deployed without this key set.
+    if cfg.contains("history_limit") { effective_cfg.history_limit = limit; }
+    if cfg.contains("keep_images") {
+        effective_cfg.keep_images = keep_images;
+    }
+    // Same "only when the caller actually set it" treatment as keep_images just above, for the
+    // same reason in reverse: a service deployed with `publish_all_interfaces: true` must keep
+    // that bind on a replayed rollback (issue #6 — a rollback must boot the container the way the
+    // deploy it reverts to booted it, not with defaults), while a service that never set the key
+    // keeps its persisted config byte-identical to before this key existed.
+    if cfg.contains("publish_all_interfaces") {
+        effective_cfg.publish_all_interfaces = publish_all_interfaces;
+    }
+    // Each resumable batch publishes its own immutable history record.
+    if cfg.contains("resume_id") {
+        if is_rollback || version.to_lower() == "latest" {
+            throw "Use resume_id only for forward deployments of an immutable tag or digest";
+        }
+        return deploy_batches(hosts, image, service, cfg, to_json(effective_cfg));
+    }
     // Every controller takes host locks in the same order.
     let skip_lock = if cfg.contains("skip_lock") { cfg.skip_lock } else { false };
     let lock_hosts = hosts;
@@ -311,6 +353,7 @@ private fn deploy_inner(hosts, image, service, cfg, is_rollback) {
 
     // Collect the per-host new-container names so the POST-COMMIT pass can finish
     // the swap (rename new->canonical, remove old) once the whole fleet is up.
+    let former = recorded_runtimes(service, hosts);
     let rolled = [];
     let metrics = #{};
     let width = if cfg.contains("parallelism") { cfg.parallelism } else { 1 };
@@ -448,6 +491,7 @@ private fn deploy_inner(hosts, image, service, cfg, is_rollback) {
 
         print("\n--- Deploy (fleet-atomic) ---");
         let options = #{
+            former: former,
             version: version,
             container_port: container_port,
             envs: envs,
@@ -482,25 +526,15 @@ private fn deploy_inner(hosts, image, service, cfg, is_rollback) {
             for h in readings.keys() { metrics[h] = readings[h]; }
             size = batch_size;
         }
+        // Every old backend and its compensation is still available here.
+        if cfg.contains("verification") {
+            print("Verifying all hosts for " + cfg.verification.duration + "s before committing...");
+            verify_rollout(hosts, cfg.verification);
+        }
     });
 
     // -------------------------------------------------------------------
     // The switches succeeded. Publish the release before retiring old containers.
-    let effective_cfg = #{
-        container_port: container_port,
-        envs: prepared.saved,
-        volumes: volumes,
-        health_path: health_path,
-        health_attempts: health_attempts,
-        health_interval: health_interval,
-        health_consecutive: health_consecutive,
-        health_timeout: health_timeout,
-        network: network,
-        domain: domain,
-        pre_deploy: pre_deploy,
-        pre_deploy_cmd: pre_deploy_cmd,
-        post_deploy_cmd: post_deploy_cmd,
-    };
     // The undo saved with this release (empty = none). Without pre_deploy_version it is the
     // plain pre_deploy_undo. With it, only a release whose pre_deploy CHANGED the schema version
     // saves one, with {before} already substituted, plus a probe record in its own state key
@@ -547,29 +581,6 @@ private fn deploy_inner(hosts, image, service, cfg, is_rollback) {
     if save_undo {
         effective_cfg.pre_deploy_undo = undo_to_save;
     }
-    // Unlike skip_build/skip_push/build_context/dockerfile/build_args/
-    // platform (all forced to build-nothing on rollback replay regardless, so persisting them
-    // would be meaningless), keep_images is a disk-hygiene behavior toggle a caller who set it
-    // once should keep getting on every replayed rollback — added ONLY when the caller actually
-    // set it (never the -1 "unset" sentinel): the sentinel doubles as an explicit-negative-value
-    // validation trigger above, so persisting it unconditionally would make EVERY future
-    // rollback() replay hit that same "negative cfg.keep_images" throw, permanently breaking
-    // rollback for any service that has ever deployed without this key set.
-    if cfg.contains("history_limit") { effective_cfg.history_limit = limit; }
-    if cfg.contains("keep_images") {
-        effective_cfg.keep_images = keep_images;
-    }
-    // Same "only when the caller actually set it" treatment as keep_images just above, for the
-    // same reason in reverse: a service deployed with `publish_all_interfaces: true` must keep
-    // that bind on a replayed rollback (issue #6 — a rollback must boot the container the way the
-    // deploy it reverts to booted it, not with defaults), while a service that never set the key
-    // keeps its persisted config byte-identical to before this key existed.
-    if cfg.contains("publish_all_interfaces") {
-        effective_cfg.publish_all_interfaces = publish_all_interfaces;
-    }
-    // Direct secrets become references. Explicitly revealed strings remain
-    // literal values in state, including history and backup copies.
-    if cfg.contains("history_limit") { effective_cfg.history_limit = limit; }
     let release = #{};
     if prev_image != "" && prev_image != image {
         release[service + ".prev"] = prev_image;
@@ -632,7 +643,7 @@ private fn deploy_inner(hosts, image, service, cfg, is_rollback) {
         else if probe_record != () { to_json(probe_record) } else { () };
     release[service + ".history"] = release_snapshot(service, to_json(#{
         id: 0, version: version, image: image, deployed_at: release[service + ".deployed_at"],
-        runtimes: runtimes, targets: targets, metrics: metrics, rollback: is_rollback, parallelism: width,
+        runtimes: runtimes, targets: targets, metrics: metrics, resume_id: checkpoint, rollback: is_rollback, parallelism: width,
         hosts: hosts, runtime: rt::container_cmd(), config: release[service + ".config"], migration: migration_record,
     }), limit);
     if stale_keys.is_empty() { state_update(release); } else { state_update(release, stale_keys); }
@@ -666,6 +677,10 @@ private fn deploy_inner(hosts, image, service, cfg, is_rollback) {
                 "Failed step(s):\n    " +
                 join(failed, "\n    ") + "\n  Verify " + host + " manually before the next deploy."
             );
+            continue;
+        }
+        if entry.changed_runtime {
+            print("[warn] Runtime changed on " + host + ". Inspect the previous runtime and reconcile before deploying again.");
             continue;
         }
         state_del(service + ".transition." + host);
@@ -1039,7 +1054,7 @@ private fn rollback_inner(hosts, service, cfg) {
         // The outer rollback already took the locks and ran the hook.
         replay.skip_lock = true;
         replay.__skip_pre_deploy_hook = true;
-        deploy_inner(hosts, image, service, replay, true);
+        deploy_inner(hosts, image, service, replay, true, ());
     } catch (err) {
         if !skip_lock { for lock_host in lock_hosts { release_deploy_lock(lock_host, lock_dir, service); } }
         throw err;

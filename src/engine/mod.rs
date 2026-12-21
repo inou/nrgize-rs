@@ -5,6 +5,7 @@ pub mod diagnostics;
 pub mod eval;
 pub mod interrupt;
 pub mod journal;
+pub mod live;
 pub mod plan;
 pub mod releases;
 pub mod remote_lock;

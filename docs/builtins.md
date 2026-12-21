@@ -506,6 +506,9 @@ These functions support `std/deploy`. Treat the returned configuration as sensit
 | `host_runtime(host)` | Remote executable for this host in the current run. |
 | `recorded_runtimes(service, hosts)` | Map of recorded runtime commands for rollback. |
 | `with_host_runtimes(overrides, body)` | Apply a map of host commands for the duration of a callback and restore the old settings on exit. |
+| `validate_verification(options)` | Checks the final verification command, window, interval and failure threshold before deployment. |
+| `verify_rollout(hosts, options)` | Runs the bounded SSH checks during deployment. Records one planned command per host in a dry run. |
+| `verified_checkpoints(service, hosts, id, image, config)` | Returns completed hosts after checking the matching snapshot and live route, container and health. Throws on drift. Reads live hosts even during preview. |
 | `rollout_wave(hosts, image, service, options, worker)` | Internal deployment helper. Joins 1–32 host workers inside the active transaction before returning their results in host order or propagating failure. |
 | `release_history(service)` | JSON history in this destination, including private configuration. |
 | `release_previous(service, host)` | Previous image and version for one host, or an empty map. |

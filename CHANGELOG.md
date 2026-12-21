@@ -8,11 +8,23 @@ The full release notes for each tag live in [`docs/releases/`](docs/releases/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-21
+
+See the [release and upgrade guide](docs/releases/v0.6.0.md).
+
 ### Added
 
+- Verify live traffic for a bounded window before commit. Configure consecutive failures for numeric metrics or exit-status checks.
+- Resume a prebuilt rollout from verified batch checkpoints and compare saved releases with `nrg diff`.
+- Deploy directory releases through systemd. Filter the terminal dashboard and stream logs for the selected container.
 - Watch the fleet in a read-only terminal dashboard and verify or restore the most recent state backup.
 - Run bounded parallel host switches, automatically unwind on failed metric checks and send optional deployment notifications.
 - Track each host’s runtime, routed target and metric samples in release history. Administrative commands and rollback now follow per-host runtime choices.
+
+### Fixed
+
+- Reconciliation checks both runtimes after a switch. A leftover container or unavailable runtime keeps the transition pending.
+- Join parallel rollout workers before rollback and prevent nested worker transactions from unwinding another host’s recovery steps.
 
 ## [0.5.0] - 2026-12-20
 
@@ -282,7 +294,8 @@ release was published, see 0.1.3). See [v0.1.2 notes](docs/releases/v0.1.2.md).
 - Secrets and remote builds use private temporary files; decrypted files are published only
   after authentication succeeds; replay and compensation redaction improved.
 
-[Unreleased]: https://github.com/inou/nrgize-rs/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/inou/nrgize-rs/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/inou/nrgize-rs/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/inou/nrgize-rs/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/inou/nrgize-rs/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/inou/nrgize-rs/compare/v0.3.0...v0.4.0
