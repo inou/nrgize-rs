@@ -2,7 +2,7 @@
 // Energize.rhai — Django Deployment
 // =============================================================================
 //
-// Zero-downtime Docker deployment for Django, built on the shared standard_deploy
+// Rolling Docker deployment for Django, built on the shared standard_deploy
 // recipe (see the `import` line below). Migrations run ONCE on the NEW image
 // (pre_deploy), then a rolling deploy with a /health/ health check.
 //

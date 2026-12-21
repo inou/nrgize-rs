@@ -25,7 +25,7 @@ Before deploying, replace the hosts, image repository and domain. The examples b
 
 If your installed template uses a bare port such as `"5432": "5432"`, add the private address as shown below. Set `domain` to your public hostname for Caddy to request a certificate.
 
-The container templates all call `recipe::standard_deploy`. In order, it does this:
+The framework templates call `recipe::standard_deploy`. This diagram shows a typical container deployment with accessories and a migration. The exact steps depend on the options you supply.
 
 ```mermaid
 flowchart TD
@@ -38,10 +38,65 @@ flowchart TD
     P --> G[Per host: start the new container]
     G --> H[Per host: wait for the health check]
     H --> I[Per host: point Caddy at the new container]
-    I --> J[After all hosts switch:<br/>remove the old containers]
+    I --> J[Finish configured checks]
+    J --> K[Commit the release]
+    K --> L[Promote candidates and retire old containers]
 ```
 
 During a failed rollout, nrg tries to put the old containers back. Registry logins and accessory changes are outside that rollback. See [recovery limits](safety.md#known-limits). The `release` template is for [directory releases](directory-releases.md) instead.
+
+## Production rollout
+
+Use this task when CI has already pushed a versioned image. It deploys to `web1` first. If the canary passes, `web2` and `web3` switch together. All three hosts commit together, so a failed final check can still send the canary back to the previous version.
+
+Prepare [the hosts and registry](deploy.md#before-the-first-deploy). Replace the aliases, repository and domain. Each host needs the following.
+
+- A Docker pull that reports the manifest digest for the tag.
+- A local endpoint on port 9100 that prints the routed app’s error fraction as one number, for example `0.003`. Replace the URL with your own metric source.
+- A valid certificate for `shop.example.com` on Caddy and a fast, read-only `/up` endpoint. The final request uses `--resolve` to reach Caddy on this host even behind a load balancer.
+
+Save this as `Energize.rhai`. Set [`DATABASE_URL`](secrets.md) for the production destination. For optional notifications, supply `NRG_SECRET_DEPLOY_WEBHOOK` in the controller environment.
+
+```rhai
+import "std/deploy" as deploy;
+
+fn ship(tag) {
+    deploy::deploy(["web1", "web2", "web3"], "ghcr.io/acme/shop:" + tag, "shop", #{
+        skip_build: true, skip_push: true, pin_digest: true,
+        domain: "shop.example.com", container_port: 3000,
+        envs: #{ DATABASE_URL: secret("DATABASE_URL") },
+        health_path: "/up", health_consecutive: 2,
+        canary: 1, batch_size: 2, parallelism: 2,
+        metric: #{
+            command: "curl -fsS --max-time 3 http://127.0.0.1:9100/shop_error_rate",
+            min: 0, max: 0.02, samples: 3, interval: 5, failures: 2
+        },
+        verification: #{
+            command: "curl -fsS --max-time 3 --resolve shop.example.com:443:127.0.0.1 https://shop.example.com/up",
+            duration: 180, interval: 30, failures: 2
+        }
+    });
+}
+```
+
+Preview the exact task. Resolve any probe warnings before the live run.
+
+```sh
+nrg validate ship v42 --dest production
+nrg run ship v42 --dest production --dry-run --json
+```
+
+The controller pins the tag to the digest reported by the first host during the live run. In each batch, two consecutive readings outside the inclusive 0–2% range on one host trigger rollback. A missing or invalid reading fails immediately. After both batches pass, [final verification](deploy.md#final-verification) runs six rounds over three minutes. Two consecutive nonzero exits on the same host trigger rollback. Lost SSH or a missed deadline fails immediately. Verification ends at commit.
+
+```sh
+nrg run ship v42 --dest production
+nrg status shop --check --dest production
+nrg history shop --dest production
+```
+
+Once two snapshots exist, compare them with `nrg diff shop --dest production`. To investigate a failure, open `nrg dashboard shop --alerts --dest production` and follow [Recovery](recovery.md). Preview a return to the previous release with `nrg rollback shop --dest production --dry-run`.
+
+If you need to keep completed batches, use the [resumable variant](deploy.md#resumable-batches). Pass a digest directly or use an immutable tag, remove `pin_digest` and choose a unique `resume_id`. The three-minute window then runs once per batch.
 
 ## Rails in containers
 
@@ -70,8 +125,8 @@ recipe::standard_deploy(#{
     health_path:       "/up",
     envs: #{
         "RAILS_ENV":       "production",
-        "DATABASE_URL":    reveal(secret("DATABASE_URL")),
-        "SECRET_KEY_BASE": reveal(secret("SECRET_KEY_BASE")),
+        "DATABASE_URL":    secret("DATABASE_URL"),
+        "SECRET_KEY_BASE": secret("SECRET_KEY_BASE"),
     },
     pre_deploy: "bin/rails db:migrate",
     accessories: [

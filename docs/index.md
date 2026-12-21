@@ -8,7 +8,7 @@ permalink: /
 {: .fs-9 }
 
 You write your deploy script in Rhai, on your machine. Each function in `Energize.rhai` is a task, and you run one with `nrg run <task>`.
-`nrg` reaches your servers over plain SSH, with no agent to install, and ships a standard library for zero-downtime container deploys behind Caddy and for directory releases.
+`nrg` connects over SSH without an agent. [Choose a deployment mode](guides.md#choosing-a-deployment-mode) for rolling container updates behind Caddy, resumable batches, or directory releases with optional systemd restarts.
 {: .fs-6 .fw-300 }
 
 ```mermaid
@@ -39,31 +39,26 @@ fn ship(tag) {
 
 Replace the example values with your hosts, image repository and domain. You need a Dockerfile, registry push access, and SSH and Docker access on each host. Check [host setup](deploy.md#before-the-first-deploy) before the first deployment.
 
-First look at the plan. A dry run reads from your hosts but changes nothing:
+Preview the task, then deploy and check the recorded hosts. The preview reads live hosts over SSH. Run only scripts you trust.
 
-```console
-$ nrg run ship v1 --dry-run
+```sh
+nrg run ship v1 --dry-run
+nrg run ship v1
+nrg status shop --check
 ```
 
-It prints the order of steps, then one line per action, each marked `[planned; execution-unverified]`. See [Dry run](dry-run.md) for the full output.
+The first command marks planned actions `[planned; execution-unverified]`. The live task builds and pushes the image. On each host, Caddy switches traffic once `/up` returns HTTP 200. If a check fails before commit, this example tries to restore every host it switched.
 
-Then run it for real:
-
-```console
-$ nrg run ship v1
-```
-
-`nrg` builds and pushes the image, starts the new container on each host, waits for the health check, and then switches traffic.
-If any host fails its check, it tries to put the old version back on every host it already switched.
-
-Upgrading from 0.1.x? See the [0.2.0 notes](releases/v0.2.0.md).
+**New in [0.6.0](releases/v0.6.0.md)** — [verify live traffic](deploy.md#final-verification) for a fixed time before commit, [resume a partial rollout](deploy.md#resumable-batches), or [restart a systemd unit](directory-releases.md#systemd). Compare releases with `nrg diff shop` and investigate alerts with `nrg dashboard shop --alerts`.
 
 ## Pick your path
 
 | I want to... | Read |
 |---|---|
 | Deploy something today | [Getting started](getting-started.md) |
-| Ship Docker images | [Deploying containers](deploy.md) |
+| Choose between containers, directories and systemd | [Deployment modes](guides.md#choosing-a-deployment-mode) |
+| Roll out a container image | [Deploying containers](deploy.md), [Production rollout](examples.md#production-rollout) |
+| Resolve a failed or interrupted deploy | [Recovery](recovery.md) |
 | Ship a build directory or a binary | [Directory releases](directory-releases.md) |
 | Handle passwords and tokens | [Secrets](secrets.md) |
 | See what will happen first | [Dry run](dry-run.md) |

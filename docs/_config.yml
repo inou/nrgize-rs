@@ -2,7 +2,7 @@
 # Served from the `docs/` folder of the default branch.
 title: Energize (nrg)
 description: >-
-  Deploy to your servers over SSH with small Rhai scripts: zero-downtime container rollouts, directory releases, encrypted secrets and honest dry runs.
+  Deploy over SSH with Rhai scripts. Roll out containers behind Caddy, verify live traffic before commit, or switch directory releases with systemd.
 
 # https://inou.github.io/nrgize-rs/
 url: https://inou.github.io

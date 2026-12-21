@@ -1,13 +1,14 @@
-// deploy.rhai — Fleet-atomic, zero-downtime deployment orchestration.
+// deploy.rhai — rolling container deployments behind Caddy.
 //
-// Validate and lock every host before building, pushing or pulling.
-// One transaction covers the migration, proxy switches and batch gates.
-// A failure unwinds the switches before any migration compensation runs.
-// Interrupted or uncertain switches leave a journal for reconciliation.
+// Validate and lock the hosts before build, push or pull. By default one
+// transaction covers migrations, switches, batch checks and final verification.
+// With resume_id, verify prior checkpoints and run one transaction per batch.
+// Wait for all workers in a wave before unwinding registered compensations.
 //
-// After the transaction succeeds, publish history, config and targets in
-// one state update. Retire old containers and promote each candidate before
-// clearing that host's journal. Pruning and notifications are best effort.
+// Publish history, config and targets after the transaction succeeds. Promote
+// each candidate and retire the old container before clearing its journal.
+// Interrupted or uncertain switches require reconciliation. Pruning and
+// notifications are best effort.
 //
 // Usage:
 //   import "std/deploy" as deploy;
@@ -33,10 +34,12 @@ import "std/runtime" as rt;
 // builtins (no import).
 
 // ---------------------------------------------------------------------------
-// Full fleet-atomic deploy
+// Container rollout
 // ---------------------------------------------------------------------------
 
-// deploy(hosts, image, service, cfg) — fleet-atomic zero-downtime deploy.
+// deploy(hosts, image, service, cfg) — commit the fleet together by default.
+// See docs/deploy.md for all options, including canary, batch_size, parallelism,
+// metric, verification, resume_id and per-host runtimes.
 //
 //   cfg: #{
 //     container_port: 3000,        // port the app listens on inside the container
@@ -68,14 +71,12 @@ import "std/runtime" as rt;
 //                                  // pre_deploy SUCCEEDED and a LATER step fails — after the fleet's
 //                                  // own compensations, and only if EVERY host was put back on its
 //                                  // old containers (otherwise it is skipped with a warning).
-//                                  // Never in rollback(). Requires pre_deploy. A failing undo is reported
+//                                  // Explicit rollback requires undo_pre_deploy. A failing undo is reported
 //                                  // loudly but never masks the original error.
-//     pre_deploy_cmd: "", post_deploy_cmd: "",  // TRUSTED-INPUT-ONLY raw shell:
-//                                  // run verbatim via ssh_exec, with NO
-//                                  // sh_quote()/escaping applied — unlike every OTHER cfg
-//                                  // field, which the stdlib quotes for you. Never build these
-//                                  // strings from untrusted input (see docs/safety.md,
-//                                  // "Escape hatches: trusted-input-only raw shell").
+//     pre_deploy_cmd: "", post_deploy_cmd: "",  // trusted shell commands over SSH.
+//                                  // The same trust rules apply to batch_check,
+//                                  // metric.command and verification.command.
+//                                  // See docs/safety.md for the trust model.
 //     // keep_images: unset,       // tagged-image retention, opt-in:
 //                                  // N >= 0 prunes image_repo's OTHER tags on each host beyond
 //                                  // the N most recent, always protecting the current and
@@ -83,7 +84,7 @@ import "std/runtime" as rt;
 //     skip_lock: false,            // opt OUT of the cross-machine deploy lock — the lock is on by default.
 //   }
 //
-// Throws if any host fails; attempts best-effort fleet compensation before re-raising.
+// A failed check triggers best-effort recovery of the active fleet or batch.
 fn deploy(hosts, image, service, cfg) {
     try {
         if cfg.contains("runtimes") {

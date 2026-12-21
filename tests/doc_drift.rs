@@ -7,7 +7,7 @@
 //!      an `nrg ...` invocation in `README.md` or any `docs/*.md` exists in the CLI;
 //!   d. relative markdown links and `#anchors` (GitHub slug rules) resolve;
 //!   e. every docs page has valid just-the-docs front matter (title, nav order, real parent).
-//!   f. Rhai snippets parse, first deploys produce a plan and local contracts run.
+//!   f. Rhai snippets parse, starter and production rollouts produce plans and local contracts run.
 
 use assert_cmd::Command;
 use std::collections::{BTreeMap, BTreeSet};
@@ -683,14 +683,70 @@ fn documented_rehearsals_run_in_an_empty_workspace() {
 }
 
 #[cfg(unix)]
-#[test]
-fn first_deploy_plans_match_the_guides() {
+fn fresh_hosts() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     // Fresh hosts: docker inspect finds no running containers. Never use real SSH.
     let ssh = dir.path().join("ssh");
     fs::write(&ssh, "#!/bin/sh\necho false\n").unwrap();
     fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn production_rollout_plans_checks_without_exposing_secrets() {
+    let dir = fresh_hosts();
+    let doc = read("docs/examples.md");
+    let script = rhai_examples(&doc)
+        .find(|s| s.contains("verification:") && s.contains("metric:"))
+        .expect("production rollout recipe");
+    fs::write(dir.path().join("Energize.rhai"), script).unwrap();
+    let output = Command::cargo_bin("nrg")
+        .unwrap()
+        .current_dir(dir.path())
+        .env_clear()
+        .env("PATH", dir.path())
+        .env("HOME", dir.path().join("home"))
+        .env("NRG_SECRET_DATABASE_URL", "private-db-value")
+        .env(
+            "NRG_SECRET_DEPLOY_WEBHOOK",
+            "https://example.com/private-hook",
+        )
+        .args([
+            "run",
+            "ship",
+            "v42",
+            "--dest",
+            "production",
+            "--dry-run",
+            "--json",
+        ])
+        .assert()
+        .success();
+    for stream in [&output.get_output().stdout, &output.get_output().stderr] {
+        let text = String::from_utf8_lossy(stream);
+        assert!(!text.contains("private-db-value") && !text.contains("private-hook"));
+    }
+    let plan: serde_json::Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+    assert_eq!(plan["execution_verified"], false);
+    let actions = plan["actions"].as_array().unwrap();
+    for host in ["web1", "web2", "web3"] {
+        let count = |needle: &str| {
+            actions
+                .iter()
+                .filter(|a| a["host"] == host && a["detail"].as_str().unwrap().contains(needle))
+                .count()
+        };
+        assert_eq!(count("shop_error_rate"), 3, "{host}");
+        assert_eq!(count("--resolve shop.example.com"), 1, "{host}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn first_deploy_plans_match_the_guides() {
+    let dir = fresh_hosts();
     for name in [
         "README.md",
         "docs/index.md",

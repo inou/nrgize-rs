@@ -2,7 +2,7 @@
 // Energize.rhai — Ruby on Rails Deployment
 // =============================================================================
 //
-// Zero-downtime Docker deployment for Rails, built on the shared standard_deploy
+// Rolling Docker deployment for Rails, built on the shared standard_deploy
 // recipe (see the `import` line below). Only the Rails-specific values live here; the common
 // registry-login + accessories + rolling-deploy flow is in the recipe.
 //

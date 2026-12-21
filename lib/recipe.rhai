@@ -41,7 +41,7 @@ const STANDARD_DEPLOY_OWN_KEYS = [
     "web_hosts", "db_host", "port", "version", "runtime", "accessories",
 ];
 
-// standard_deploy(cfg) — registry login → accessories → zero-downtime rolling deploy.
+// standard_deploy(cfg) — registry login → accessories → rolling deploy behind Caddy.
 fn standard_deploy(cfg) {
     if cfg.contains("runtimes") {
         return with_host_runtimes(cfg.runtimes, || standard_deploy_inner(cfg));

@@ -2,7 +2,7 @@
 // Energize.rhai — Next.js Deployment
 // =============================================================================
 //
-// Zero-downtime Docker deployment for Next.js, built on the shared standard_deploy
+// Rolling Docker deployment for Next.js, built on the shared standard_deploy
 // recipe (see the `import` line below). The DB + DATABASE_URL are OPTIONAL (only if you use a
 // database for API routes). Health check on /api/health.
 //

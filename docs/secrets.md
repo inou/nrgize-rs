@@ -93,6 +93,10 @@ fn ship(tag) {
 
 Strings produced with `reveal`, including assembled URLs, remain strings in state. Protect old snapshots too. Set `NRG_STATE_ENCRYPT=1` with the project age key pair available to encrypt the entire state file and its backup on the next successful state write. Later runs recognize encrypted files automatically. Keep both keys available to writers and securely back up the identity. Losing it prevents recovery. Audit logs and the run journal stay local and use redaction.
 
+For [resumable deployments](deploy.md#resumable-batches), nrg compares secret references by name. After rotating a value, use a fresh `resume_id` so hosts that already committed also receive it. Keep IDs and metric readings free of secrets. Both can appear in history.
+
+Pass `notify_webhook: secret("SHOP_WEBHOOK")` in deploy options or set `NRG_SECRET_DEPLOY_WEBHOOK` on the controller to cover CLI rollbacks too. Application logs shown in `nrg logs` or the dashboard can contain sensitive data. Filter it in the application before logging.
+
 ## In CI
 
 CI usually has no `.nrg-key`. Give it the plaintext in an environment variable instead:
@@ -156,12 +160,13 @@ Anyone with `.nrg-key` can decrypt every secret in the repo. To let a teammate d
 
 ## Using a secret in a script
 
-`secret("NAME")` returns a `Secret`, a sealed value. Printing it shows a marker, never the value. Joining it to a string with `+` throws. Interpolating it with `${...}` gives the placeholder text `NRG_SECRET_NEEDS_REVEAL_OR_SH_QUOTE`, and the error comes when that text reaches a command builtin such as `ssh_exec`. You have two ways to use it:
+`secret("NAME")` returns a `Secret`, a sealed value. Printing it shows a marker, never the value. Joining it to a string with `+` throws. Interpolating it with `${...}` gives the placeholder text `NRG_SECRET_NEEDS_REVEAL_OR_SH_QUOTE`, and the error comes when that text reaches a command builtin such as `ssh_exec`. Choose the form the receiving function expects.
 
 | You want | Write |
 |----------|-------|
 | a quoted shell argument (visible in the process arguments) | `sh_quote(secret("X"))` |
-| the plaintext (an env map, a JSON body) | `reveal(secret("X"))` |
+| an application environment value for `deploy()` | `envs: #{ DATABASE_URL: secret("DATABASE_URL") }` |
+| plaintext for a function that requires a string, such as a JSON body | `reveal(secret("X"))` |
 
 Here is an `Energize.rhai` with the mistake (`bad`) and a `reveal` (`dbg`) next to `show`:
 
@@ -209,7 +214,7 @@ nrg refuses a secret in these cases:
   Error: Runtime error: secret 'PLAIN' in .../shop/.energize/secrets is not encrypted; plaintext values are not allowed in secrets files. Replace it with `nrg secrets encrypt PLAIN`, or supply it via $NRG_SECRET_PLAIN.
   ```
 
-- The secrets file is owned by another user, or other users can write to it. Anyone who could write the file could pick the password nrg uses.
+- On Unix, the secrets file belongs to another user or is world-writable. The ownership check permits group writes. Restrict write access to people you trust to choose the values nrg uses.
 - The file is encrypted but there is no `.nrg-key`. The error tells you to run `nrg secrets init` or copy the team's key.
 
 ## Commands

@@ -295,6 +295,8 @@ Rules to know:
 - **A dry run records undo steps but never runs them.** The plan lists each one as `register compensation`.
 - **`deploy()` refuses to run inside your own transaction.** It has its own rollback. Call it at the top level of a task instead.
 
+For container rollouts, use [deployment options](deploy.md#options) to set the transaction scope. `parallelism` controls concurrent switches. `resume_id` commits each successful batch separately. Make hooks safe to run again after an interruption. Tasks that change a database or call an external API need their own recovery plan.
+
 Undo code that itself fails can leave a half-finished state. So can a change that has no undo registered. Keep undo code small and safe to run twice. More on this in [Safety and limits](safety.md).
 
 ## Staging and production
@@ -339,6 +341,6 @@ A name may use ASCII letters, digits, `-` and `_`.
 
 ## Next
 
-- [Deploying containers](deploy.md): roll out an image to your hosts with no downtime.
+- [Deploying containers](deploy.md): check readiness before switching traffic with Caddy.
 - [Dry run](dry-run.md): see what a run would do before it does it.
 - [Builtins](builtins.md): every function that is always available.

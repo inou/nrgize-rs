@@ -218,6 +218,8 @@ A contract runs in a restricted engine. It can import only `std/contracts` and `
 
 ## What rehearsal does not do
 
+A local contract can exercise startup and cleanup commands. It cannot prove a Caddy switch, systemd restart, metric threshold or [verification window](deploy.md#final-verification) on the real hosts. Test these in a separate environment with the intended runtime, permissions and timeouts. [Preview the exact task](dry-run.md#previewing-a-rollout) before deploying. Check live containers afterwards with `nrg status shop --check`.
+
 - Rehearsal starts commands locally. A command you supply can still run SSH or contact a remote service.
 - It is not a sandbox. Your commands have your normal file and network access, so write them for throwaway resources.
 - It does not install runtimes. Anything your commands need must already be on `PATH`.

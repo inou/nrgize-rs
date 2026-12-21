@@ -17,6 +17,8 @@ flowchart LR
     C -->|"needs a change"| A
 ```
 
+Already running nrg? Read the [0.6.0 upgrade guide](releases/v0.6.0.md) before updating controllers that share state. For a build directory, binary or existing systemd unit, see [Choosing a deployment mode](guides.md#choosing-a-deployment-mode).
+
 ## Install
 
 The install script downloads the right build for your system, checks its sha256 checksum and puts `nrg` in `~/.local/bin`:
@@ -86,7 +88,7 @@ To upgrade, run `brew update && brew upgrade inou/nrg/nrg`.
 |---|---|
 | `ssh` | Running commands on SSH hosts and transferring files. Local tasks need no SSH server. |
 | `age` and `age-keygen` | For key generation and encrypted secrets. Scripts that only use `NRG_SECRET_<NAME>` environment variables can run without age. Get them from [age](https://github.com/FiloSottile/age). |
-| `docker` or `podman` | Deploying containers. It must be on the server, and on your machine when your script builds an image there. Scripts use `docker` unless they call `rt::set_runtime` to choose `podman` or `nerdctl` (see [Standard library](stdlib.md#stdruntime)). |
+| `docker`, `podman` or `nerdctl` | Use a runtime on each container host and on the machine that builds the image. Docker is the default. Set [the session runtime](stdlib.md#stdruntime) or [override it by host](deploy.md#options). |
 
 You do not need `rsync` or `scp`. File upload and download use `ssh`.
 
@@ -229,7 +231,7 @@ fn ship(tag) {
 
 For a first deploy, follow [the host setup instructions](deploy.md#before-the-first-deploy). Build from a local Dockerfile after logging in to the registry, or set both `skip_build: true` and `skip_push: true` for an image already in the registry.
 
-The dry run shows the order: lock, build, push, pull, set up the proxy (Caddy), start the new container on each host, switch traffic, remove the old one.
+Each host needs `curl` for health checks and `nc -z` for choosing a free port. The dry run previews the build, push, pull and Caddy setup. During the live run, each candidate must pass its health check before traffic switches. nrg saves the release before retiring the old containers.
 
 ```console
 $ nrg run ship v1 --dry-run
@@ -250,6 +252,15 @@ PLAN (dry run — no changes made):
 ```
 
 Read [Deploying containers](deploy.md) before the first real run. It covers the Dockerfile, registry login, server setup and rollback. See [Secrets](secrets.md) for how to supply registry credentials.
+
+Once the hosts are ready and the plan matches your deployment, run the task and check the result.
+
+```sh
+nrg run ship v1
+nrg status shop --check
+```
+
+Test `https://shop.example.com/up` with your own domain too. If a host shows drift or a pending transition, follow [Recovery](recovery.md). For the next release, see the [production rollout](examples.md#production-rollout).
 
 ## Check your setup with nrg doctor
 

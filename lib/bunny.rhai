@@ -310,10 +310,8 @@ private fn snapshot_current_tag(app_id, container_name, container, cfg) {
 
 // deploy_app(cfg) -> HttpResponse — upgrade one Bunny app's container to a new image.
 // cfg: #{app_id, api_key, container, image_tag, image_name?, image_digest?}.
-// Snapshots the CURRENT image tag into state (bunny.<app_id>.<container>.prev) before patching,
-// so rollback_app(cfg) can revert it later — mirroring lib/deploy.rhai's own single-snapshot
-// `<service>.prev` convention (rollback only ever targets the
-// single snapshotted .prev — this module inherits the same, deliberate scope).
+// After a successful patch, save the previous tag and available image identity.
+// Bunny keeps one predecessor per app and container, separate from std/deploy history.
 fn deploy_app(cfg) {
     reject_scale_region_keys(cfg, "bunny::deploy_app");
     validate_probe(cfg);
@@ -326,12 +324,8 @@ fn deploy_app(cfg) {
 }
 
 // rollback_app(cfg) -> HttpResponse — revert to the previously-deployed tag.
-// cfg: #{app_id, api_key, container}. Throws if no previous image was ever snapshotted (i.e.
-// deploy_app was never called for this app_id/container in this state store). Deliberately never
-// forwards image_name/image_digest even if a caller's cfg happens to still carry them from a
-// prior deploy_app(cfg) call using the SAME map — a rollback's PATCH body is always exactly
-// {id, imageTag}, see patch_container's own comment above. `.prev` only ever snapshots the tag,
-// so a digest-pinned deploy's rollback cannot restore the previous digest, only the previous tag.
+// cfg: #{app_id, api_key, container}. Requires a saved predecessor.
+// Restore its saved name and digest when present. Legacy state has only a tag.
 fn rollback_app(cfg) {
     reject_scale_region_keys(cfg, "bunny::rollback_app");
     let prev = state_get(prev_key(cfg.app_id, cfg.container));

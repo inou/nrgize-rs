@@ -435,8 +435,8 @@ A transaction lets you register undo steps as you go. If the body throws, the un
 
 | Signature | Returns | Dry run | Notes |
 | --- | --- | --- | --- |
-| `transaction(body)` | `()` | Runs the body. Undo steps are listed in the plan, never run | `body` is a closure. On success the undo steps are dropped. |
-| `on_rollback(cb)` | `()` | Plans `register compensation`, never registers or calls `cb` | Registers an undo closure. It runs only if the enclosing `transaction` fails. |
+| `transaction(body)` | `()` | Runs the body. Undo steps are listed in the plan, never run | `body` is a closure. The outermost successful transaction drops the steps. A successful nested transaction leaves them available to its parent. |
+| `on_rollback(cb)` | `()` | Plans `register compensation`, never registers or calls `cb` | Registers an undo closure in the active transaction. Outside a transaction it has no effect. |
 | `in_transaction()` | bool | Same | `true` while any `transaction` is active, including nested ones. |
 
 ```rhai
@@ -507,9 +507,9 @@ These functions support `std/deploy`. Treat the returned configuration as sensit
 | `recorded_runtimes(service, hosts)` | Map of recorded runtime commands for rollback. |
 | `with_host_runtimes(overrides, body)` | Apply a map of host commands for the duration of a callback and restore the old settings on exit. |
 | `validate_verification(options)` | Checks the final verification command, window, interval and failure threshold before deployment. |
-| `verify_rollout(hosts, options)` | Runs the bounded SSH checks during deployment. Records one planned command per host in a dry run. |
+| `verify_rollout(hosts, options)` | Runs [bounded checks](deploy.md#final-verification) sequentially across hosts in each timed round before commit. Records one planned command per host in a dry run. |
 | `verified_checkpoints(service, hosts, id, image, config)` | Returns completed hosts after checking the matching snapshot and live route, container and health. Throws on drift. Reads live hosts even during preview. |
-| `rollout_wave(hosts, image, service, options, worker)` | Internal deployment helper. Joins 1–32 host workers inside the active transaction before returning their results in host order or propagating failure. |
+| `rollout_wave(hosts, image, service, options, worker)` | Internal deployment helper. Joins 1–32 host workers inside the active transaction before returning their results in host order or propagating failure. Workers can register undo steps but cannot start nested transactions. Dry runs use serial callbacks. |
 | `release_history(service)` | JSON history in this destination, including private configuration. |
 | `release_previous(service, host)` | Previous image and version for one host, or an empty map. |
 | `runtime_container_absent(code, message)` | True for an explicit missing container from the runtime. |

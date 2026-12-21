@@ -1,12 +1,7 @@
-//! `nrg rollback <service> [--host h]... [--image tag] [--undo-pre-deploy] [--dry-run] [--lock-timeout secs]` —
-//! roll a service back via the stdlib's `deploy::rollback(hosts, service, cfg)`, without
-//! requiring the project's own `Energize.rhai` to define a wrapper function around it (`nrg run rollback` already worked, but only for projects that had hand-written one).
-//!
-//! Hosts default to every host `.energize/state.json` records for the service (the same
-//! `StateStore::hosts_for` lookup `nrg remove` uses) — `--host` (repeatable) overrides that to a
-//! specific subset. `--image` overrides the stdlib's own snapshotted `<service>.prev`; omit it
-//! to use the persisted rollback target (or the stdlib's own error if none exists — e.g. a
-//! mutable `:latest` `.prev`).
+//! `nrg rollback` calls `deploy::rollback` without a project-specific wrapper.
+//! Targets default to all recorded hosts in the selected destination. Repeat `--host`
+//! to choose a subset. By default, the hosts must have compatible previous releases.
+//! `--to` selects a snapshot including configuration. `--image` overrides the image.
 //!
 //! This reuses `nrg exec`/`nrg run`'s shared `execute_with`/`wire_run` wiring (state lock,
 //! SIGINT/SIGTERM interrupt handling, `--dry-run` overlay support, audit-trail logging) rather
@@ -25,13 +20,12 @@ pub struct RollbackArgs {
     #[arg(long)]
     pub host: Vec<String>,
 
-    /// Roll back to this image instead of the stdlib's snapshotted `<service>.prev`. Must not be
-    /// empty/blank if given (an unset shell variable expanding to `""` is refused rather than
-    /// silently falling back to `.prev`).
+    /// Override the image using the saved service settings. An empty value is refused.
+    /// Without --image or --to, rollback looks up each selected host's previous release.
     #[arg(long)]
     pub image: Option<String>,
 
-    /// Restore the latest snapshot of a version or a specific #ID.
+    /// Restore saved options from the latest matching version or full image, or an exact '#ID'.
     #[arg(long, conflicts_with = "image")]
     pub to: Option<String>,
 
@@ -61,15 +55,15 @@ pub struct RollbackArgs {
 
 pub fn execute(args: &RollbackArgs) -> i32 {
     // An unset shell variable (`--image "$TAG"` where $TAG is empty)
-    // must NOT silently fall back to the stdlib's automatic `.prev` lookup — that's a different
+    // must NOT silently fall back to the stdlib's automatic previous-release lookup — that's a different
     // rollback target than the caller almost certainly intended, and the failure is silent
     // (exit 0) since an empty override is otherwise indistinguishable from "no override given"
     // (see `run_rollback`'s `if __nrg_image != ""` check).
     if let Some(img) = &args.image {
         if img.trim().is_empty() {
             eprintln!(
-                "Error: --image cannot be empty or blank; omit the flag entirely to use the \
-                 stdlib's snapshotted <service>.prev instead."
+                "Error: --image cannot be empty or blank. Omit the flag to use the \
+                 selected hosts' previous release instead."
             );
             return 1;
         }
@@ -96,7 +90,7 @@ pub fn execute(args: &RollbackArgs) -> i32 {
 
     // The audit trail must record which hosts/image this rollback
     // actually targeted — a bare `"target":"app","args":[]` entry is indistinguishable from the
-    // default (roll every recorded host back to `.prev`), losing exactly the facts an audit
+    // default (select the recorded hosts' previous release), losing exactly the facts an audit
     // trail exists for on the one command that's reached for during an incident.
     let mut audit_args: Vec<String> = args.host.iter().map(|h| format!("--host={h}")).collect();
     if let Some(img) = &args.image {

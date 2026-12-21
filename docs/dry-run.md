@@ -6,7 +6,7 @@ nav_order: 5
 
 # Dry run
 
-`--dry-run` shows you every change a script would make, and makes none of them. This page explains what it runs, what it only plans, and how to read the plan.
+`--dry-run` evaluates your script and records planned changes. Only preview trusted scripts. Read commands such as `ssh_probe` still execute. This page explains what it runs, what it only plans, and how to read the plan.
 
 ## Example
 
@@ -75,7 +75,7 @@ Four reads, no changes.
 1. **Changes are listed, not run.** Every command that would change something adds a row to the plan and returns success with empty output.
 2. **Reads run for real.** Looking at a container, a port or a URL happens against the hosts as they are right now. A dry run can connect to your hosts and fetch your URLs.
 3. **A read after a planned change still sees the old state.** If the plan would start a new container, a later "is it running?" check still answers as the host is now: `false`. Only `nrg`'s own state (`state_set`, `state_get`) remembers planned writes, and only in memory. The footer's "nothing carries across steps" is about host commands, not this state.
-4. **An unreachable host does not stop the plan.** A container or port check that cannot run adds a row like `[probe failed — assuming shop-web absent]`, answers "absent", and the plan goes on. Other reads return their real failure result (`ssh_probe` gives exit code 255). A live run throws on the same failure.
+4. **Probe failures depend on the operation.** A container or port check that cannot run adds a row like `[probe failed — assuming shop-web absent]`, answers "absent", and the plan goes on. Other reads return their real failure result (`ssh_probe` gives exit code 255). An unreachable [resumable checkpoint](#previewing-a-rollout) can stop the plan.
 5. **Waits are assumed to pass.** Some waits print `[dry-run] assuming ...`. The deploy health check prints `health check passed ...` even though nothing was probed. Either way the wait returns success. `sleep` does nothing.
 6. **Values only a change could produce are placeholders.** A new container's host port shows as `<auto>`. Output of a local command is empty.
 7. **Exit 0 is not a promise.** It means the script ran to the end under these assumptions. A live run can still fail.
@@ -112,6 +112,20 @@ flowchart TD
 Stdlib waits such as `wait_healthy` (in `std/healthcheck`) skip their probes and assume success. The `sleep` builtin returns at once.
 
 Every builtin decides this for itself. `nrg` does not read your shell command to guess whether it changes anything. `ssh_exec("web1", "ls")` is planned even though `ls` is harmless. Use `ssh_probe` when you want a read. See [Builtins](builtins.md) for each one.
+
+## Previewing a rollout
+
+`nrg validate ship v42` evaluates your task with dry-run semantics. `nrg validate` alone only evaluates the top level. Use `nrg run ship v42 --dry-run --json` for a redacted action list. Check the exit status and the `execution_verified` field before using the plan in CI.
+
+| Feature | What the preview does |
+| --- | --- |
+| `pin_digest` | Uses a placeholder until the live pull reports the manifest digest. |
+| `parallelism` | Plans host switches serially. The plan cannot predict worker completion order. |
+| `batch_check` and `metric` | Plans the commands, including each sample, without waiting or measuring thresholds. |
+| `verification` | Plans one command per host. The live run repeats it over the configured window. |
+| `resume_id` | **Checks existing checkpoints live**, including the running container, route, port and HTTP health. An inconsistent checkpoint can stop the preview. |
+
+The [production example](examples.md#production-rollout) plans nine metric reads and three verification commands. A successful preview provides no evidence about live response times or real readings.
 
 ## Reading the plan
 
@@ -197,7 +211,7 @@ Without the guard, the dry run would see `shop-web` as missing and throw. The st
 - It takes no lock. The `lock` rows only show what a live run would do.
 - It writes no state to disk.
 - It adds no entry to the audit log or the run journal, so `nrg audit` will not list it.
-- It cannot predict a failing health check. Health checks are assumed to pass.
+- It assumes the new candidate passes startup checks. Existing resumable checkpoints still require live health checks.
 - `ssh_probe` runs for real, with whatever command you give it. Never put a change behind `ssh_probe`; a dry run would perform it.
 - It does not check that your hosts accept the commands. It only lists them.
 

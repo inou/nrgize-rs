@@ -26,7 +26,7 @@ Run it with `nrg run ship`, or add `--dry-run` to see the plan first.
 
 | Module | What it is for | Guide |
 | --- | --- | --- |
-| `std/deploy` | Zero-downtime rolling deploys, rollbacks and accessory containers | [Deploying containers](deploy.md) |
+| `std/deploy` | Rolling container deploys, rollbacks and accessory containers | [Deploying containers](deploy.md) |
 | `std/release` | Versioned directories on a host, switched with a `current` symlink | [Directory releases](directory-releases.md) |
 | `std/systemd` | Deploy and roll back directory releases served by an existing systemd unit | [Systemd](directory-releases.md#systemd) |
 | `std/release_recipes` | Build defaults for Rails, Django, Next.js, Phoenix and Laravel | [Directory releases](directory-releases.md) |
@@ -55,7 +55,7 @@ Under `--dry-run`, functions that change something are only recorded in the plan
 
 ## std/deploy
 
-Rolls a new image out to every host. The default is one host at a time. Set `parallelism` to switch more hosts within a batch. If a host or a batch check fails during rollout, nrg tries to restore the previous containers on hosts that already switched. See [recovery limits](safety.md#known-limits). This is the module most scripts need.
+By default, hosts switch one at a time and commit together. `parallelism` limits simultaneous switches within a batch. `batch_check` and `metric` run after each batch, and `verification` runs before commit. Setting [`resume_id`](deploy.md#resumable-batches) gives each batch its own transaction, hooks and verification window. A failed check triggers recovery only for the active transaction.
 
 ```rhai
 import "std/deploy" as deploy;
@@ -77,7 +77,7 @@ Run `nrg run back` only after a second successful deployment has recorded a prev
 | --- | --- |
 | `deploy(hosts, image, service, cfg)` | Build, push, pull, start the new container on each host, wait for it to be healthy, then switch Caddy to it. |
 | `deploy(hosts, image, service)` | Same, with every option at its default. |
-| `rollback(hosts, service, cfg)` | Deploy the previous image again, with the options it was deployed with. `cfg` overrides them. Set `cfg.image` to roll back to a specific image instead; the options of the last deploy are then used. Set `cfg.undo_pre_deploy: true` to also undo the migration of the release you leave, with the `pre_deploy_undo` saved for it (see [Undoing the migration](deploy.md#undoing-the-migration)). |
+| `rollback(hosts, service, cfg)` | Redeploy the selected hosts’ previous release. Conflicting images or configurations require a common target or separate calls. `cfg.image` overrides the image using service settings. `cfg.undo_pre_deploy: true` requests [migration undo](deploy.md#undoing-the-migration). |
 | `rollback(hosts, service)` | Same, with no overrides. |
 | `accessory_run(host, name, image, cfg)` | Start a long-lived container such as Postgres. Does nothing if it is already running. |
 | `accessory_run(host, name, image)` | Same, with no options. |
@@ -87,17 +87,17 @@ Run `nrg run back` only after a second successful deployment has recorded a prev
 | `accessory_stop(host, name)` | Stop the container but keep it and its volumes. Does nothing if it is already stopped. |
 | `run_post_deploy_hook(hosts, cmd)` | Run `cmd` on every host and return a list of `"host: error"` strings for the hosts where it failed. `deploy()` calls this for `post_deploy_cmd`; you rarely call it yourself. |
 
-`image` is the full reference, such as `ghcr.io/acme/shop:v1`. The tag (`v1`) is the version. An image with no tag has the version `latest`. Use a unique tag for each deployment that you might need to roll back.
+`image` is the full reference, such as `ghcr.io/acme/shop:v1`. The tag (`v1`) is the version. A bare repository defaults to `latest`. A digest reference uses the digest value as its version. Use a unique tag for each deployment that you might need to roll back.
 
 For every `deploy()` option (`container_port`, `envs`, `health_path`, `domain`, `pre_deploy`, `pre_deploy_version`, `pre_deploy_undo`, `keep_images`, and so on) see [Deploying containers: Options](deploy.md#options). `accessory_*` functions take `ports`, `envs`, `volumes`, `network` and `cmd`.
 
 ### Hooks you can define
 
-If your script defines these functions, `deploy()` and `rollback()` call them. All three take `(service, image, hosts)`.
+These script hooks take `(service, image, hosts)`. With `resume_id`, deploy hooks run for each batch that needs deployment. The standalone `nrg rollback` command uses the standard library directly and skips your script’s hook definitions.
 
 | Function | When it runs | If it throws |
 | --- | --- | --- |
-| `hook_pre_deploy` | Before anything changes | The deploy stops. |
+| `hook_pre_deploy` | Before the rollout starts. During scripted rollback, the hook can run before host locks are acquired. | The deploy stops. |
 | `hook_post_deploy` | After the deploy is committed | A warning is printed. |
 | `hook_post_rollback` | After a rollback finishes | A warning is printed. |
 
@@ -111,14 +111,15 @@ fn hook_post_deploy(service, image, hosts) {
 
 ### State keys
 
-After a successful deploy, `deploy()` saves these keys in `.energize/state.json`. `nrg status`, `nrg rollback` and later deploys read them.
+A deploy journals switches and commits snapshots in `.energize/state.json` or the directory set by `NRG_STATE_DIR`. Keys below are relative to the selected destination. The latest commit can cover just one batch. Inspect each host with `nrg status` and `nrg history` before [rolling back](deploy.md#rolling-back).
 
 | Key | Holds |
 | --- | --- |
 | `<service>.version` | The version just deployed, such as `v2`. |
 | `<service>.image` | The full image reference just deployed. |
-| `<service>.prev` | The image that ran before. This is the default rollback target. |
-| `<service>.prev_config` | The options of the deploy before this one, used when you roll back to `.prev`. |
+| `<service>.history` | Retained snapshots and each host’s current and previous IDs. The previous pointer supplies the default rollback target. Snapshots include private configuration, runtimes, targets, metrics and optional checkpoint IDs. |
+| `<service>.prev` | Previous service image for compatibility with legacy state. Hosts may have different predecessors. |
+| `<service>.prev_config` | Compatibility settings for `.prev`, used for example when an explicit image matches that key. |
 | `<service>.config` | The options of this deploy as JSON, so a rollback can reuse them. It can contain secret values, and the `pre_deploy_undo` command if the release ran `pre_deploy`. |
 | `<service>.pre_deploy_probe` | JSON saved when a release with `pre_deploy_version` changed the schema version: the image, the undo, the version command and the versions before and after. A rollback with `undo_pre_deploy` checks the database is still at the version after. Kept out of `.config` on purpose, but like `.config` it can hold a revealed secret if the probe or undo command contains one. It is removed by any deploy that neither writes nor keeps it. |
 | `<service>.release_hosts` | Every host the current release (image) was deployed to, as JSON. A repeat deploy of the same image adds hosts (a canary first, then the rest); a new image starts the list again. A rollback replaces it with the hosts it rolled back. A rollback with `undo_pre_deploy` needs all of them. |
@@ -126,11 +127,11 @@ After a successful deploy, `deploy()` saves these keys in `.energize/state.json`
 | `<service>.port.<host>` | The port on that host where the container is published. |
 | `<service>.target.<host>` | Where Caddy sends traffic on that host, such as `localhost:13000`. |
 | `<service>.deployed_at` | The UTC time of the deploy. It is empty in a dry run. |
-| `<service>.runtime.cmd`, `<service>.runtime.name` | The container CLI this deploy used. |
-| `nrg.runtime.cmd`, `nrg.runtime.name` | The same, kept for `nrg status`, `nrg logs` and `nrg app exec`. |
-| `<service>.transition.<host>` | A note written while a host is being switched. If it is still there later, `nrg` could not finish the switch. Check that host by hand. |
+| `<service>.runtime.cmd`, `<service>.runtime.name` | Service runtime defaults for older records without per-host metadata. |
+| `nrg.runtime.cmd`, `nrg.runtime.name` | Legacy runtime defaults shared across services in this destination. |
+| `<service>.transition.<host>` | Journal entry created before starting the candidate. A remaining entry blocks further deployment to that host. See [Recovery](recovery.md#interrupted-switch). |
 
-Keep `.energize/state.json` out of git and backups. Only the encrypted secrets files are committed. See [what to commit](secrets.md#what-to-commit).
+Keep state, backups and pre-restore copies private and out of Git. [Secret references](secrets.md#secrets-in-deployment-history) keep application credentials out of new snapshots when passed directly in `envs`.
 
 ## std/systemd
 
@@ -275,7 +276,7 @@ fn smoke() {
 | `docker_push(host, tag)` | Push `tag` from `host`. Use `""` for your own machine. |
 | `docker_push(tag)` | Push from your own machine. |
 | `docker_pull(host, tag)` | Pull `tag` on one host. Throws on failure. |
-| `docker_pull_all(hosts, tag)` | Pull on all hosts in parallel. Throws and names the hosts that failed. |
+| `docker_pull_all(hosts, tag)` | Group hosts by runtime and pull in parallel within each group. Throws and names the hosts that failed. |
 | `docker_run(host, tag, name, cfg)` | Start a detached container with `--restart unless-stopped`. Returns the result; check `.ok` yourself. |
 | `docker_run(host, tag, name)` | Same, with no options. |
 | `docker_run_once(host, tag, command, cfg)` | Run `command` in a throwaway container (`run --rm`) and return the result. `deploy()` uses it for `pre_deploy`. |

@@ -4,7 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 You write your deploy script in Rhai (a small scripting language), on your machine. Each function in `Energize.rhai` is a task, and you run one with `nrg run <task>`.
-`nrg` reaches your servers over plain SSH, with no agent to install, and ships a standard library for zero-downtime container deploys behind Caddy (a web server that handles HTTPS for you) and for [directory releases](docs/directory-releases.md) (upload a folder, switch to it, roll back instantly).
+`nrg` connects over SSH without an agent. [Choose a deployment mode](docs/guides.md#choosing-a-deployment-mode) for rolling container updates behind Caddy, resumable batches, or directory releases with optional systemd restarts.
 
 ```mermaid
 flowchart LR
@@ -55,7 +55,7 @@ Before you start, you need:
 - A `Dockerfile` in the current directory. `nrg` builds the image on your machine.
 - Docker on your machine, logged in to `ghcr.io` so it can push.
 - Two Linux servers, `web1` and `web2`, that you can reach over SSH and that have Docker installed. They must be able to pull `ghcr.io/acme/shop` (the image is public, or each host is logged in), and you must have connected to each host once so its key is in `known_hosts`.
-- The SSH user needs access to Docker and permission to create or update `/etc/caddy` on first boot. Install `curl` on each host.
+- The SSH user needs access to Docker and permission to create or update `/etc/caddy` on first boot. Install `curl` and netcat with `nc -z` on each host for HTTP checks and port selection.
 - The name `shop.example.com` must point at both servers, and ports 80 and 443 must be free on them, so Caddy can get HTTPS certificates. See [Getting started](docs/getting-started.md) to prepare the servers.
 
 If CI has already pushed the image, add `skip_build: true, skip_push: true,` to the map inside `ship`. The hosts will pull the specified tag directly.
@@ -104,33 +104,30 @@ PLAN (dry run — no changes made):
 
 Every row in the real output ends with `[planned; execution-unverified]`. The `...` above also hides that text and the middle of long commands.
 
-A dry run changes nothing on your servers, but it does read their current state over SSH. If it cannot reach a host, it assumes nothing is there yet, so the plan is only accurate when SSH works.
+A preview evaluates trusted code and reads live hosts. If a probe fails, check SSH access before relying on the plan. See [Dry run](docs/dry-run.md).
 
-When the plan looks right, run it for real:
+When the plan looks right, deploy and check the result.
 
 ```bash
 nrg run ship v1
+nrg status shop --check
 ```
 
-`nrg` builds and pushes the image, pulls it on each host, sets up Caddy on each host if it is not running (it listens on ports 80 and 443), starts the new container, waits for `/up` to answer, and then switches traffic to it. If a step fails, it tries to undo the earlier ones; see [Safety and limits](docs/safety.md) for when you may need to step in.
-
-Upgrading from 0.1.x? See the [0.2.0 notes](docs/releases/v0.2.0.md).
+The task builds and pushes the image, pulls it on each host and starts Caddy if needed. Caddy switches traffic on each host once the new container answers HTTP 200 on `/up`. By default, a failed rollout check makes nrg try to restore all switched hosts. With [resumable batches](docs/deploy.md#resumable-batches), earlier successful batches stay live.
 
 ## Checking a rollout and recovering a release
 
-With [nrg 0.5.0](docs/releases/v0.5.0.md) or later, you can preview a task, check the deployed fleet and select a saved release.
+The [0.6.0 upgrade guide](docs/releases/v0.6.0.md) covers state compatibility and new rollout options. The [production example](docs/examples.md#production-rollout) combines a canary, parallel switches, numeric thresholds and a fixed [verification window](docs/deploy.md#final-verification). Checks stop at commit.
 
 ```bash
-nrg validate ship v2
-nrg run ship v2 --dry-run --json
-nrg status shop --check
+nrg status shop --check --json
+nrg dashboard shop --alerts
 nrg history shop
-nrg rollback shop --to v1 --dry-run
+nrg diff shop                     # needs two retained snapshots
+nrg rollback shop --dry-run       # preview each host’s previous release
 ```
 
-Validation and dry runs evaluate trusted scripts and can read live hosts. After an interrupted switch, preview recovery with `nrg reconcile shop --host web1`. Add `--apply` to clear the journal once the saved release, container and route agree. See the [recovery checks](docs/cli.md#nrg-reconcile) and [deployment options](docs/deploy.md).
-
-The [0.6.0 guide](docs/releases/v0.6.0.md) covers bounded [verification under live traffic](docs/deploy.md#final-verification), [resumable batches](docs/deploy.md#resumable-batches) and [systemd deployments](docs/directory-releases.md#systemd). Use `nrg diff shop` to compare snapshots and `nrg dashboard shop --alerts` to inspect hosts that need attention. Press **l** for the selected container’s logs.
+Press **l** in the live dashboard for the selected container’s logs. After an interruption, inspect pending transitions with `nrg reconcile shop`. See [Recovery](docs/recovery.md) before clearing a record, retrying a task or restoring a backup.
 
 ## Documentation
 
@@ -139,7 +136,8 @@ Read it online at <https://inou.github.io/nrgize-rs/>.
 | Page | What it covers |
 |---|---|
 | [Getting started](docs/getting-started.md) | Install, prepare a server, and make your first deploy. |
-| [Guides](docs/guides.md) | Writing scripts, container deploys, directory releases, secrets, dry runs and testing. |
+| [Guides](docs/guides.md) | Compare container, directory and systemd deployments, then prepare and test a task. |
+| [Recovery](docs/recovery.md) | Resolve interrupted switches, mixed releases and damaged state. |
 | [CLI](docs/cli.md) | Every `nrg` command and flag. |
 | [Builtins](docs/builtins.md) | The functions available in every script, such as `ssh_exec` and `http_get`. |
 | [Standard library](docs/stdlib.md) | The `std/...` modules you import, such as `std/deploy`. |

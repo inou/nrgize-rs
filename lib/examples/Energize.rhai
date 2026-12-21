@@ -68,7 +68,9 @@ deploy::accessory_run(DB_HOST, SERVICE + "-redis", "redis:7", #{
     volumes: #{ "myapp-redis-data": "/data" },
 });
 
-// 3. Deploy web service with zero-downtime rolling update.
+// 3. Deploy behind Caddy. Each host switches after its readiness check.
+//    The default rollout keeps old containers through the final checks.
+//    After the run, use nrg status <service> --check to inspect the fleet.
 //    DB_HOST here is "deploy@10.0.0.3" — take the hostname part for the URLs. The DB password is
 //    a Secret; reveal() it AND url_encode() it so a password containing @ / : / # can't corrupt
 //    the postgres:// connection string. Redaction matches a registered secret as a SUBSTRING, so

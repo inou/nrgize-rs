@@ -1,11 +1,11 @@
 // caddy.rhai — Caddy reverse-proxy management (proxy_boot / proxy_deploy / proxy_remove /
 // proxy_set_tls / proxy_maintenance / proxy_list / proxy_stop / proxy_boot_all), the proxy the
-// fleet-atomic deploy() drives.
+// container rollout in std/deploy drives.
 //
 // MODEL: Caddy runs as a container with host networking and its admin API on
 // localhost:2019. Each service is one HTTP route tagged with `@id: <service>`, whose
 // reverse_proxy points at a single upstream (the live container's host:port). A
-// zero-downtime traffic switch is an atomic admin-API call that replaces that route's
+// traffic switch is an atomic admin-API call that replaces that route's
 // upstream — Caddy applies config changes gracefully (in-flight requests drain).
 //
 //   import "std/caddy" as proxy;
@@ -102,12 +102,12 @@ fn proxy_boot_all(hosts) {
 }
 
 // ---------------------------------------------------------------------------
-// Deploy (zero-downtime traffic switch)
+// Deploy (switch the Caddy upstream)
 // ---------------------------------------------------------------------------
 
 // proxy_deploy(host, service, target, cfg) — point `service` at `target` (host:port) via the
 // Caddy admin API. Create-or-update: PATCH the existing `@id:<service>` route's upstream, or
-// POST a new route if it doesn't exist yet. Caddy applies the change gracefully (zero-downtime).
+// POST a new route if it doesn't exist yet. Caddy applies the route change gracefully.
 //   cfg: #{ domain: "" }   (a non-empty domain adds a host match -> automatic HTTPS)
 // Returns the ExecResult; throws on failure.
 fn proxy_deploy(host, service, target, cfg) {

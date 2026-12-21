@@ -6,9 +6,9 @@ nav_order: 2
 
 # Deploying containers
 
-Ship a Docker image to one or more hosts with no downtime, and roll it back if you need to.
+Roll out a container image behind [Caddy](https://caddyserver.com). Caddy handles HTTPS and routes traffic to the new container after it passes its health check. These examples use Docker. You can also [select a runtime per host](#runtimes-and-notifications).
 
-Each host runs two things for you: Docker, which runs your container, and [Caddy](https://caddyserver.com), a reverse proxy. Caddy gets HTTPS certificates for your domain and sends visitors to whichever container is healthy. `nrg` sets Caddy up for you.
+By default, the fleet commits together. Choose [resumable batches](#resumable-batches) to keep successful batches live after a later failure. See the [production rollout](examples.md#production-rollout) for a canary with checks under traffic.
 
 ## The whole thing in one script
 
@@ -42,7 +42,7 @@ $ nrg run ship v1 --dry-run
 
 The output is a log of the steps, then a `PLAN` with one line per action (lock, build, push, pull, Caddy, start, switch, clean up). [Dry run](dry-run.md) shows it in full.
 
-A dry run still reads from your hosts. It runs no builds, pulls or container starts, and it assumes health checks pass. See [Dry run](dry-run.md).
+The preview reads from your hosts. It skips builds, pulls and container starts and assumes candidate health checks pass. Existing resumable checkpoints still require live checks.
 
 When the plan looks right, run it for real:
 
@@ -54,7 +54,7 @@ It prints the same steps, with real container names and ports.
 
 ## Before the first deploy
 
-Replace the sample image, host names and domain before deploying. Point DNS at the hosts and allow inbound HTTP and HTTPS on ports 80 and 443. Each Linux host needs `curl`, Docker and the Caddy proxy. The SSH user must be able to run Docker and create or update `/etc/caddy` when booting Caddy. Authenticate on the build machine for pushes and on each host for private pulls. See [Registry login](stdlib.md#stdregistry). `nrg setup` installs Docker (with `--yes`) and starts Caddy. Look first:
+Replace the sample image, host names and domain before deploying. Point DNS at the hosts and allow inbound HTTP and HTTPS on ports 80 and 443. Each Linux host needs `curl`, netcat (`nc -z`) for port selection, Docker and the Caddy proxy. The SSH user must be able to run Docker and create or update `/etc/caddy` when booting Caddy. Authenticate on the build machine for pushes and on each host for private pulls. See [Registry login](stdlib.md#stdregistry). `nrg setup` installs Docker (with `--yes`) and starts Caddy. Look first:
 
 ```console
 $ nrg setup --host web1 --host web2 --dry-run
@@ -90,68 +90,42 @@ If you skip `nrg setup` and Docker is already there, `deploy()` still boots Cadd
 
 ## What happens during a deploy
 
-`deploy()` does the slow, safe work first. It switches traffic only after the new container passes its health check, and it keeps the old container until every host has switched.
+For the script above, nrg takes the host locks, builds and pushes the image, then pulls it on the hosts. Hosts using the same runtime pull in parallel. The optional [migration](#database-migrations) runs once before traffic moves. nrg then makes sure Caddy is running.
 
-1. Take the deploy lock on every host.
-2. Build the image on your machine (skip with `skip_build`).
-3. Push it to the registry (skip with `skip_push`).
-4. Pull it on each host. Hosts using the same runtime pull in parallel.
-5. Run your `pre_deploy` command, if you set one. See [Database migrations](#database-migrations). If a later step fails, `pre_deploy_undo` runs after the unwinding below, when every host was restored.
-6. Make sure Caddy is running on every host.
-7. Switch hosts within each batch. By default, these steps run on one host at a time.
-   - Start the new container on a free port on `127.0.0.1`.
-   - Poll `health_path` until it answers `200`.
-   - Switch Caddy to the new container.
-   - Leave the old container running.
-8. Run any configured batch check and [metric checks](#metric-checks) after each batch, including the last.
-9. Run the optional [final verification window](#final-verification) with all old backends available.
-10. When every check has passed, save the new version in `.energize/state.json`. Then, on each host, rename the new container to `shop-web`, stop and remove the old one, and release the lock.
-
-Here is one host:
+This diagram shows an upgrade on one host. The old container serves port 13000 while the candidate starts on 13001.
 
 ```mermaid
 sequenceDiagram
     participant N as nrg
     participant D as web1 Docker
     participant C as web1 Caddy
-    N->>D: pull ghcr.io/acme/shop:v1
-    N->>D: run shop-web-v1 on 127.0.0.1:13000
-    loop until 200
-        N->>D: curl /up on port 13000
+    N->>N: Journal the candidate and previous target
+    N->>D: Start shop-web-v2-13001 on loopback
+    loop Until ready or attempts exhausted
+        N->>D: Check /up on port 13001
     end
-    N->>C: route shop to port 13000
-    Note over D: old shop-web still running
-    Note over N: all hosts passed
-    N->>D: rename shop-web-v1 to shop-web
-    N->>D: stop and remove old container
+    N->>C: Route shop to port 13001
+    Note over D,C: The old shop-web is still running
+    N->>N: Finish batch checks and optional verification
+    N->>N: Commit release history and targets
+    N->>D: Rename shop-web to shop-web-old
+    N->>D: Rename the candidate to shop-web
+    N->>D: Stop and remove shop-web-old
+    N->>N: Clear the completed transition
 ```
 
-By default hosts roll one at a time in the order you list them. You can enable bounded concurrency inside each batch. During the roll, hosts that have switched serve the new version and the rest still serve the old one.
+Hosts switch in list order by default. A canary goes first. Each batch can switch up to `parallelism` hosts at once. nrg waits for those workers before starting the next group. Old and new versions can serve traffic simultaneously.
+
+| Stage | Default rollout | With `resume_id` |
+| --- | --- | --- |
+| `batch_check` then [numeric metrics](#metric-checks) | After each batch, including the last | Same |
+| [Final verification](#final-verification) | Once across all switched hosts | Once per batch |
+| Save history, promote candidates and retire old containers | After all batches pass | After each successful batch |
+| Failed check before commit | Try to restore every host switched in this run | Try to restore the active batch only |
 
 ## When something fails
 
-Suppose `web1` switches fine and `web2` never becomes healthy. This is a real run against a fake `web2` that always answers `503`. It takes about a minute, because `nrg` tries 30 times (`health_attempts`) before it gives up:
-
-```console
-$ nrg run ship v3
-...
-  [web1]
-    starting shop-web-v3-13000 on port 13000
-    waiting for health...
-  health check passed on web1 (1/30, 1/1 consecutive)
-    switching traffic -> localhost:13000
-
-  [web2]
-    starting shop-web-v3-13000 on port 13000
-    waiting for health...
-Error: Runtime error: Health check failed on web2 after 30 attempts: http://localhost:13000/up (last status: 503, needed 1 consecutive pass(es)) @ 'std/deploy' (line 794, position 9)
-in call to function 'deploy' (from 'std/deploy') (line 6, position 13)
-...
-$ echo $?
-1
-```
-
-`nrg` undoes what it did:
+In the default rollout, suppose `web1` switches and `web2` never returns HTTP 200. Here is the recovery path if every undo step succeeds.
 
 ```mermaid
 flowchart TD
@@ -163,11 +137,11 @@ flowchart TD
     F --> G[deploy throws, exit code 1]:::fail
 ```
 
-Until the whole fleet passes, the old containers keep running. If a later host fails, every switched host is pointed back at its old container. `deploy()` throws, so `nrg run` exits non-zero. Your script can `try`/`catch` the error if it wants to do more.
+If a worker fails, nrg waits for the other workers in that group before undoing changes. No later group starts. If restoring a route is uncertain, nrg keeps the candidate available and leaves a transition record. A migration stays applied unless you configured [migration undo](#if-a-later-step-fails) and every host was restored.
 
-The unwinding does not touch your database. If you ran a `pre_deploy` migration, it stays applied unless you set `pre_deploy_undo` (which runs only if every host was restored). See [Database migrations](#database-migrations).
+**After the rollout checks pass**, the transaction ends. A failed state write at that point can leave live traffic ahead of recorded state. A cleanup warning can also leave a pending transition after a successful commit. Resumable deployments stop before the next batch if cleanup is incomplete.
 
-What `nrg` cannot undo: if your network drops, or `nrg` is killed, in the middle of a switch, it cannot know which version Caddy points at. In that case it keeps the new container and leaves a transition journal (`shop.transition.<host>` in state) for you to check. The next deploy to that host refuses to start (`Unreconciled deployment transition for shop on web1; verify remote routing and containers before clearing this journal.`) until you have checked and cleared it. Run `nrg reconcile shop --host web1` to inspect it. Use `--apply` to clear a verified record, or use `nrg remove shop --host web1 --yes --purge-state` if you intend to remove the container and its deployment records. See [Known limits](safety.md#known-limits).
+Run `nrg status shop --check` and preview `nrg reconcile shop`. Follow [Recovery](recovery.md) before retrying or clearing a transition.
 
 ## Options
 
@@ -190,7 +164,7 @@ Put these in the map you pass as the fourth argument to `deploy()`. Every key is
 | `history_limit` | `10` | Number of recent snapshots to retain, minimum 2. Current and previous snapshots of recorded hosts also survive. |
 | `pin_digest` | `false` | Pull the tag on the first host, read Docker’s manifest digest and use that digest for the whole fleet, migration and future rollback. An unsupported pull format stops deployment. Dry runs use a placeholder. |
 | `canary` | `0` | Number of hosts in the first batch, in the order supplied. |
-| `batch_size` | fleet size | Maximum hosts per subsequent batch. |
+| `batch_size` | fleet size, or 1 with `resume_id` | Maximum hosts per subsequent batch. |
 | `parallelism` | `1` | Maximum concurrent host switches in a batch, from 1 through 32. |
 | `runtimes` | empty map | Override the remote runtime by SSH alias, for example `#{ web2: "podman" }`. Supports Docker, Podman and nerdctl. |
 | `metric` | none | Sample a number on each switched host. See [Metric checks](#metric-checks). |
@@ -198,7 +172,7 @@ Put these in the map you pass as the fourth argument to `deploy()`. Every key is
 | `resume_id` | none | [Commit individual batches](#resumable-batches) and verify completed hosts on retry. |
 | `notify_webhook` | none | A webhook URL supplied as a `Secret` for deploy and rollback events. |
 | `batch_pause` | `0` | Seconds to wait between successful batches. |
-| `batch_check` | none | Trusted shell command run on every host in each completed batch. Failure unwinds the whole rollout. |
+| `batch_check` | none | Trusted shell command run on every host in each completed batch. Failure triggers recovery for the active transaction. |
 | `keep_images` | unset | Keep only the newest N other tags of the image on each host. The current and previous tags are always kept. |
 | `pre_deploy` | none | Command run once in the new image before traffic moves. See [Database migrations](#database-migrations). |
 | `pre_deploy_version` | none | Command that prints the database schema version, such as `bin/rails db:version`. `nrg` reads it before and after `pre_deploy`. Needs `pre_deploy`. See [Database migrations](#database-migrations). |
@@ -214,11 +188,11 @@ Put these in the map you pass as the fourth argument to `deploy()`. Every key is
 | `skip_push` | `false` | Do not push. A build with a comma-separated `platform` pushes as it builds, so that combination is refused. |
 | `skip_lock` | `false` | Do not take the deploy lock. See [Safety and limits](safety.md). |
 
-The version is the image tag: `ghcr.io/acme/shop:v1` is version `v1`. An image with no tag is version `latest`.
+A tagged image such as `ghcr.io/acme/shop:v1` has version `v1`. A bare repository defaults to `latest`. If you supply a digest directly, the version comes from the digest. Use a quoted snapshot ID to select the exact release in history.
 
 `proxy` is not an option you need. If you set it, the only accepted value is `"caddy"`.
 
-`pre_deploy`, `pre_deploy_version`, `pre_deploy_undo`, `pre_deploy_cmd` and `post_deploy_cmd` are run exactly as you write them. Never build them from input you do not trust.
+`pre_deploy`, `pre_deploy_version`, `pre_deploy_undo`, `pre_deploy_cmd`, `post_deploy_cmd`, `batch_check`, `metric.command` and `verification.command` run exactly as you write them. Never build them from input you do not trust.
 
 By default the container's port is published on `127.0.0.1` only, so people reach your app through Caddy and not directly.
 
@@ -243,9 +217,11 @@ fn ship(tag) {
 }
 ```
 
-Each wave finishes before the next wave starts. A failed worker stops later waves. All workers finish before the fleet begins undoing its changes. Batch checks run after switching the whole batch, including the last batch. Metric sampling follows `batch_check` and precedes `batch_pause`. The old containers stay available until every batch passes.
+Each wave finishes before the next wave starts. A failed worker stops later waves. All workers finish before the fleet begins undoing its changes. Batch checks run after switching the whole batch, including the last batch. Metric sampling follows `batch_check` and precedes `batch_pause`. The old containers stay available until the fleet commits, or until their own batch commits in resumable mode.
 
 Choose a trusted SSH command that prints a single finite number for the newly routed application. Supply at least one inclusive threshold, `min` or `max`. The default is one sample and no wait. Set `samples` to 1–100 and `interval` to a nonnegative number of seconds between rounds. A threshold breach triggers rollback on the first failure by default. To tolerate intermittent spikes, set `metric.failures` between 1 and `samples`. Each good reading resets the consecutive breach count on that host. An unavailable command, nonzero exit or invalid reading aborts immediately. History includes all valid readings from committed batches, including tolerated spikes. Automatic migration undo still needs its separate configuration. Dry runs plan the command without sampling. Monitoring ends at commit. Successful readings appear in history, so use non-sensitive metrics.
+
+### Runtimes and notifications
 
 The `runtimes` map uses the exact host names passed to the deploy. Unlisted hosts use the selected default. Continue supplying the same map for forward deploys. The CLI uses the recorded runtime for each host on rollback, reconciliation, status, logs, app exec and removal. A rollback uses the runtime currently managing each host’s active container. It defaults to a sequential rollout and does not replay the previous release’s metric command.
 
@@ -253,7 +229,7 @@ For notifications, supply `notify_webhook` or set `NRG_SECRET_DEPLOY_WEBHOOK` in
 
 ## Final verification
 
-If a problem appears only under real traffic, add a final check after the last batch. The previous containers and routes remain available for rollback throughout the window.
+If a problem appears only under real traffic, add a final check after the last batch (after each batch with `resume_id`). The old containers keep running throughout the window so nrg can switch the routes back if verification fails.
 
 ```rhai
 import "std/deploy" as deploy;
@@ -273,7 +249,7 @@ Install the trusted check command on each host. It must exit zero for a pass. In
 
 Use whole seconds with `1 <= interval <= duration <= 86400`. The default `failures` is 1 and cannot exceed the number of rounds. Allow enough time to check every host in sequence within each interval, including the last partial interval. The controller applies the shorter of the command timeout and remaining round time. A missed deadline, lost SSH connection (exit 255) or execution error aborts immediately. Use read-only checks with their own timeouts because ending an SSH connection cannot guarantee remote work stopped.
 
-A dry run plans one check per host and skips the wait. The command stays out of release history. Checks end when the deployment commits. There is no background process.
+A dry run plans one check per host and skips the wait. The command stays out of release history. nrg stops checking at commit and leaves no background process. Caddy continues its own upstream health checks while serving traffic. These checks do not trigger a later nrg rollback.
 
 ## Resumable batches
 
@@ -294,6 +270,8 @@ fn ship(tag) {
 - Each batch commits and cleans up independently. The default batch size in this mode is one host. The verification window, batch checks and deployment hooks apply to each batch. Use idempotent hooks. A failure unwinds the active batch only. Earlier batches remain live and can leave the fleet on mixed versions.
 - On retry, nrg checks the stored image, saved release configuration, current snapshot, runtime, running container, published port, Caddy route and HTTP health before skipping a completed host. Keep host order and settings stable. Use a new ID for different builds or rotated secret values. Secret references compare by name. History retention bounds how long checkpoints are available.
 - Inspect interrupted switches with `nrg reconcile shop`. After a hard stop, check for stale [deployment locks](safety.md) and resolve pending transitions before retrying. The controller never assumes an interrupted command succeeded. Check the completed fleet with `nrg status shop --check`.
+
+In this example, if `web1` commits and `web2` fails, the second batch attempts to roll back. After [checking the fleet](recovery.md#mixed-releases), rerun the original command, for example `nrg run ship v42`. The controller checks `web1` before proceeding with `web2` and `web3`. Even a dry run performs those live checkpoint checks.
 
 ## Database migrations
 
@@ -374,7 +352,7 @@ Treat the undo as a safety net, not a plan. A down-migration can lose data, for 
 
 ## Secrets in the container
 
-`envs` needs plain strings. Wrap a secret in `reveal()`:
+Pass a `Secret` directly in the application’s `envs` map. This lets nrg save a reference to the name and resolve it again on rollback.
 
 ```rhai
 import "std/deploy" as deploy;
@@ -385,7 +363,7 @@ fn ship(tag) {
     deploy::deploy(global::HOSTS, "ghcr.io/acme/shop:" + tag, "shop", #{
         domain: "shop.example.com",
         envs: #{
-            "DATABASE_URL": reveal(secret("DATABASE_URL")),
+            "DATABASE_URL": secret("DATABASE_URL"),
             "RAILS_ENV": "production",
         },
     });
@@ -394,11 +372,7 @@ fn ship(tag) {
 
 `secret("DATABASE_URL")` reads the value from the environment variable `NRG_SECRET_DATABASE_URL`, or from a file you made with `nrg secrets encrypt`. See [Secrets](secrets.md).
 
-Passing `secret("DATABASE_URL")` without `reveal()` fails with `refusing to concatenate a Secret into a string`. The error comes late, after the build, push and pull.
-
-`nrg` writes the variables to a temporary file on the host, permissions 0600, and starts the container with `--env-file`. They never appear in the command line or in the plan. Anyone with Docker access on the host can still read them with `docker inspect`.
-
-`nrg` also saves your effective options in `.energize/state.json`, so a rollback can reuse them. That includes revealed secret values. Keep `.energize/state.json` (and its `.bak` copy) out of git, CI artifacts and backups. Only the encrypted secrets files are committed. See [what to commit](secrets.md#what-to-commit).
+The runtime receives the plaintext value. Restrict access to container inspection and logs. A value converted to a string with `reveal()` can persist in state, backups and retained releases. Protect those files and consider [state encryption](secrets.md#secrets-in-deployment-history).
 
 ## Multi-arch builds
 
@@ -439,41 +413,21 @@ If you set neither and your machine differs from the first host, a real deploy s
 
 ## Rolling back
 
-Each host has a previous snapshot. The service-wide `shop.prev` key remains for compatibility. Preview the selected hosts and image before rolling back.
-
-```console
-$ nrg rollback shop --dry-run
-==> Rolling back shop to ghcr.io/acme/shop:v1
-==> Deploying shop v1 to 2 host(s)
-...
-==> Deploy complete: shop v1
-```
-
-Run it without `--dry-run` to do it. It is a normal deploy of the older image, with the same health checks and the same unwinding on failure. It reuses the options that older image was deployed with. By default it does not run `pre_deploy` or `pre_deploy_undo`, so your database schema stays as it is. To undo the migration too, see [Undoing the migration](#undoing-the-migration).
-
-To go to a specific image, name it:
-
-```console
-$ nrg rollback shop --image ghcr.io/acme/shop:v0
-```
-
-You can also call it from a script, as in the example at the top: `deploy::rollback(global::HOSTS, "shop")`.
-
-Each host keeps its own previous release. Rolling back web1 leaves web2’s target intact. If hosts have conflicting targets, choose a snapshot explicitly or operate on one host at a time.
+By default, `nrg rollback shop` looks up each recorded host’s previous snapshot. Hosts added on the last deploy may have no predecessor. When selected hosts have different previous images or configurations, choose compatible hosts with repeated `--host` flags or specify a single target with `--to`.
 
 ```sh
 nrg history shop
+nrg rollback shop --dry-run
+nrg rollback shop --host web1 --to '#3' --dry-run
 nrg rollback shop --to v40 --dry-run
-nrg rollback shop --to '#3'
 ```
 
-A snapshot restores the saved container options. Its image must still be available in the registry. A rollback keeps the database unchanged unless you request a supported migration undo. A tag can move, so use `pin_digest: true` or provide a digest to reproduce the same image.
+- `--to` selects the latest matching version or full image, or an exact quoted snapshot ID. It restores saved container options. **The host list is independent of the snapshot.** Omit `--host` to target all recorded hosts.
+- `--image ghcr.io/acme/shop:v0` overrides the image using the service’s compatibility settings. Prefer `--to` when you need the settings of a particular release. A saved `:latest` is refused as an automatic target. Keep the image in the registry and use immutable tags or digests.
+- Omit `--dry-run` to proceed. A rollback pulls the image and runs the normal startup health checks using each host’s current runtime. It skips build, push and migrations by default. It does not replay the previous metric command, final verification or resumable batches.
+- A successful rollback records a release. Running rollback again can return you to the version you just left. Check `nrg status shop --check` and the application before proceeding.
 
-Three things to know:
-
-- After a rollback, the "previous" image is the one you just left. Running `nrg rollback shop` twice takes you back to the broken version.
-- If the saved previous image is tagged `:latest`, rollback refuses it, and you have to name an image with `--image`. `deploy()` also warns when you deploy `:latest`. Use real version tags.
-- `nrg rollback` acts on the hosts recorded in state. Add `--host web1` to roll back one host only.
+In a script, use `deploy::rollback(global::HOSTS, "shop")` as in the first example. See [Recovery](recovery.md#mixed-releases) for a partial rollout.
 
 ### Undoing the migration
 
@@ -539,7 +493,10 @@ Accessories have no health check and no rollback. `accessory_run` and `accessory
 | I want to... | Run |
 | --- | --- |
 | See what is deployed and whether it is running | `nrg status shop` |
-| Fail in CI unless every host is running | `nrg status shop --check --json` |
+| Compare the last two saved releases | `nrg diff shop` |
+| Inspect alerts and press **l** for logs | `nrg dashboard shop --alerts` |
+| Investigate pending transitions | `nrg reconcile shop` |
+| Fail CI on drift, mixed versions or failed host checks | `nrg status shop --check --json` |
 | Follow logs from all hosts | `nrg logs shop -f` |
 | Open a console in the live container | `nrg app exec shop --host web1 -i -- bin/rails console` |
 | See what ran, when and who ran it | `nrg audit` |
@@ -565,8 +522,8 @@ shop
   deployed_at:      2026-11-10 17:31:55 UTC
   previous:      ghcr.io/acme/shop:v1
   hosts:
-    web1                         target localhost:13000        [offline]
-    web2                         target localhost:13000        [offline]
+    web1                         target localhost:13000        [offline] docker  expected ghcr.io/acme/shop:v2  previous ghcr.io/acme/shop:v1
+    web2                         target localhost:13000        [offline] docker  expected ghcr.io/acme/shop:v2  previous ghcr.io/acme/shop:v1
 ```
 
 The service header describes the last deployment. Read the host rows for each host’s rollback target after a partial rollout. `--offline` reads only saved state. Online checks compare the image, published ports and Caddy route with the saved target.

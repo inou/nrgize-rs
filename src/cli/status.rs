@@ -19,7 +19,8 @@ pub struct StatusArgs {
     /// Skip the live per-host container probe; show only what's recorded in state.json.
     #[arg(long)]
     pub offline: bool,
-    /// Require healthy containers, expected images, Caddy routes and no pending switches.
+    /// Fail on missing hosts, unhealthy containers, mixed versions, image, port or route drift,
+    /// or pending switches. Does not send an HTTP request to the app.
     #[arg(long, conflicts_with = "offline")]
     pub check: bool,
     /// Emit structured service and host status.

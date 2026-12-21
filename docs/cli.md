@@ -36,7 +36,7 @@ nrg <command> --help  # list the flags of one command
 | [`nrg diff`](#nrg-diff) | Compare two retained release snapshots offline. |
 | [`nrg history`](#nrg-history) | List retained container releases. |
 | [`nrg reconcile`](#nrg-reconcile) | Inspect unfinished traffic switches. |
-| [`nrg rollback`](#nrg-rollback) | Go back to the previous image. |
+| [`nrg rollback`](#nrg-rollback) | Deploy a saved release to selected hosts. |
 | [`nrg remove`](#nrg-remove) | Stop and remove a service's container. |
 | [`nrg lock`](#nrg-lock) | Look at, take or release a service's deploy lock. |
 | [`nrg ssh`](#nrg-ssh) | Open a shell on a host. |
@@ -47,7 +47,7 @@ The examples on this page use one app called `shop`, with the image `ghcr.io/acm
 
 ### Global option: `--dest <name>`
 
-`--dest` picks a destination, such as `staging` or `production`. Staging and production use different state keys. Secret lookup can fall back to the shared secrets file.
+`--dest` selects a namespace, such as `staging` or `production`. It leaves SSH aliases, container names and routes unchanged. Choose separate hosts in your script. Staging and production use different state keys. Secret lookup can fall back to the shared secrets file.
 
 ```sh
 nrg --dest staging status shop
@@ -63,7 +63,7 @@ Error: conflicting --dest values "a" and "b"; give --dest once
 
 A name may contain ASCII letters, digits, `-` and `_`. When you use `--dest`, `nrg` prints `[nrg] destination: <name>` on stderr first.
 
-`nrg rehearse` does not accept `--dest`. It always works in a fresh temporary folder. `nrg rollback` must use the same `--dest` as the deploy it undoes. See [Destinations](#destinations).
+`nrg rehearse` and `nrg restore` reject `--dest`. Rehearsal uses a temporary folder. Restore covers all destinations. `nrg rollback` must use the same `--dest` as the deploy it undoes. See [Destinations](#destinations).
 
 Every command also accepts `-h`/`--help`. `nrg -V` or `nrg --version` prints the version.
 
@@ -72,7 +72,7 @@ Every command also accepts `-h`/`--help`. `nrg -V` or `nrg --version` prints the
 Call one function from your script.
 
 ```sh
-nrg run <fn> [args...] [--file <path>] [--dry-run] [--lock-timeout <seconds>]
+nrg run <fn> [args...] [--file <path>] [--dry-run [--json]] [--lock-timeout <seconds>]
 ```
 
 Save this as `Energize.rhai`:
@@ -119,6 +119,7 @@ nrg run ship v42 --dry-run
 | `[args...]` | none | Arguments for the function. |
 | `--file <path>` | `Energize.rhai` | The script to use. |
 | `--dry-run` | off | Print the plan and change nothing. No lock, no state writes. See [Dry run](dry-run.md). |
+| `--json` | off | With `--dry-run`, print the redacted plan as JSON. |
 | `--lock-timeout <seconds>` | wait forever | Stop waiting for the state lock after this many seconds. `0` means fail at once if the lock is taken. |
 
 `nrg run` runs the whole top level of the file (imports, constants and any other top-level statements). Then it calls your function.
@@ -180,7 +181,7 @@ Functions are sorted by name. The argument count shows when it is not zero.
 Run a script from the first line to the last.
 
 ```sh
-nrg exec [file] [--dry-run] [--lock-timeout <seconds>]
+nrg exec [file] [--dry-run [--json]] [--lock-timeout <seconds>]
 ```
 
 Use `nrg exec` when your script does its work at the top level, with no functions. The framework starters from `nrg init --template rails`, `django`, `nextjs`, `phoenix` and `laravel` work this way. Use [`nrg run`](#nrg-run) when your script has named functions.
@@ -188,7 +189,8 @@ Use `nrg exec` when your script does its work at the top level, with no function
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `[file]` | `Energize.rhai` | The script to run. |
-| `--dry-run` | off | Print the plan and change nothing. No lock, no state writes. |
+| `--dry-run` | off | Preview the script without locking or writing state. |
+| `--json` | off | With `--dry-run`, print the redacted plan as JSON. |
 | `--lock-timeout <seconds>` | wait forever | Stop waiting for the state lock after this many seconds. `0` means fail at once. |
 
 ```sh
@@ -493,9 +495,10 @@ Refreshes start 10 seconds after the last poll finishes. Set `--interval` to 1â€
 ## `nrg restore`
 
 ```sh
-nrg restore
-nrg restore --apply
-nrg status --check
+nrg restore                   # inspect the previous state write
+nrg restore --apply           # replace state for every destination
+nrg status --check            # default destination
+nrg status --check --dest production
 ```
 
 The first command validates `state.json.bak` and reports the number of keys and pending transitions. The backup covers **all destinations**. The command refuses `--dest`. The backup represents the previous state write, which may have happened halfway through a deployment.
@@ -514,23 +517,16 @@ nrg status [service] [--offline] [--check] [--json]
 | --- | --- | --- |
 | `[service]` | every service in state | The service name you gave `deploy()`. |
 | `--offline` | off | Do not contact the hosts. Show only what `.energize/state.json` recorded. Cannot be combined with `--check`. |
-| `--check` | off | Fail for stopped, unreachable or unhealthy containers, mixed versions, pending transitions, image drift or an unverifiable Caddy route or port. Legacy records without images receive only the running and health checks. |
+| `--check` | off | Exit 1 for an empty selection, stopped, unreachable or unhealthy containers, mixed versions, pending transitions, image drift or an unverifiable Caddy route or port. Legacy records without images receive only the running and health checks. |
 | `--json` | off | Print a JSON list of services and host probes. |
 
-```sh
-nrg status shop
-```
+Read the service header as the last commit. After a partial rollout, use the individual host rows for current and previous images. For example, a host row from `nrg status shop --offline` can look like this.
 
 ```text
-shop
-  version:      v42
-  image:      ghcr.io/acme/shop:v42
-  deployed_at:      2026-11-10 17:33:51 UTC
-  previous:      ghcr.io/acme/shop:v41
-  hosts:
-    web1                         target localhost:13000        [running, healthy]
-    web2                         target localhost:13000        [running, healthy]
+    web1                         target localhost:13000        [offline] docker  expected ghcr.io/acme/shop:v42  previous ghcr.io/acme/shop:v41
 ```
+
+Online rows also show the observed image, ports and route. `DRIFT` marks a mismatch and `PENDING TRANSITION` flags an unfinished switch. A mix of expected or observed images can fail `--check` even when each container runs.
 
 Each host shows one of these:
 
@@ -548,11 +544,11 @@ Each host shows one of these:
 ```sh
 nrg status                  # every service
 nrg status shop --offline   # no network, state only
-nrg status shop --check     # exit code 1 if anything is down
+nrg status shop --check     # fail on drift, mixed versions or a failed host check
 nrg status shop --json      # for scripts
 ```
 
-`nrg status` reads container deployments. It does not know about directory releases. It never takes the state lock, so it is safe to run during a deploy. Without `--check`, the exit code stays 0 even when a host is down.
+`nrg status` covers container deployments. It reads without taking the state lock, so a deploy in progress can show transient differences. Without `--check`, a successful report can exit 0 even when a host is down. `--check` inspects runtime health and routing. A running container without a health check can pass. Test application HTTP behavior separately. See [Recovery](recovery.md).
 
 ## `nrg audit`
 
@@ -669,7 +665,7 @@ The report includes changed image, version, operation, parallelism and per-host 
 
 ## `nrg history`
 
-`nrg history <service> [--json]` lists retained releases newest first in the selected destination. Each record has an ID, version, image, timestamp and participating hosts. New records also show whether a deploy or rollback produced the snapshot, which hosts use it as their previous release, and the per-host runtime, target and metric samples. JSON includes `parallelism` and the optional `resume_id`. Older records have limited metadata and default to the deploy label. Current hosts can differ after a partial rollout. The JSON report omits configuration and migration commands. Legacy state can only supply the last two images and may lack dates.
+`nrg history <service> [--json]` lists retained releases newest first in the selected destination. Each record has an ID, version, image, timestamp and participating hosts. New records also show whether a deploy or rollback produced the snapshot, which hosts use it as their previous release, and the per-host runtime, target and metric samples. In JSON, inspect `current_hosts` and `previous_hosts` for the per-host release pointers, `parallelism` for the switch limit and `resume_id` for a resumable rollout. Older records have limited metadata and default to the deploy label. Current hosts can differ after a partial rollout. The JSON report omits configuration and migration commands. Legacy state can only supply the last two images and may lack dates.
 
 ## `nrg reconcile`
 
@@ -685,10 +681,10 @@ nrg reconcile shop --host web1 --apply
 
 ## `nrg rollback`
 
-Put a service back on its previous image.
+Deploy an earlier container release. The default lookup uses each selected hostâ€™s previous snapshot.
 
 ```sh
-nrg rollback <service> [--host <host>]... [--image <image> | --to <version>] [--undo-pre-deploy] [--dry-run] [--lock-timeout <seconds>] [--file <path>]
+nrg rollback <service> [--host <host>]... [--image <image> | --to <selector>] [--undo-pre-deploy] [--dry-run [--json]] [--lock-timeout <seconds>] [--file <path>]
 ```
 
 You do not need a `rollback` function in your script. `nrg` calls the standard library's rollback for you.
@@ -697,10 +693,11 @@ You do not need a `rollback` function in your script. `nrg` calls the standard l
 | --- | --- | --- |
 | `<service>` | required | The service name you gave `deploy()`. |
 | `--host <host>` | every recorded host | Roll back this host only. Repeat for more. |
-| `--to <version>` | previous release per host | Replay the newest matching version or exact snapshot ID such as `'#3'`, including its saved options. Incompatible with `--image`. A newly added host with no predecessor needs an explicit target when rolled back alone. |
-| `--image <image>` | the saved previous image | Roll back to this exact image. An empty value is refused, so an unset shell variable cannot fall back silently. |
+| `--to <selector>` | previous release per host | Replay the newest matching version or full image, or an exact snapshot ID such as `'#3'`, including its saved options. Incompatible with `--image`. A newly added host with no predecessor needs an explicit target when rolled back alone. |
+| `--image <image>` | unset | Override the image using saved service settings. An empty value is refused, so an unset shell variable cannot fall back silently. |
 | `--undo-pre-deploy` | off | After the containers are rolled back, also run the `pre_deploy_undo` the current release was deployed with. Refused up front if there is none saved. See [Undoing the migration](deploy.md#undoing-the-migration). |
 | `--dry-run` | off | Print the plan and change nothing. No lock, no state writes. |
+| `--json` | off | With `--dry-run`, print the redacted plan as JSON. |
 | `--lock-timeout <seconds>` | wait forever | Stop waiting for the lock after this many seconds. |
 | `--file <path>` | `Energize.rhai` | Only marks the project. `nrg` does not read or run the file. |
 
@@ -735,6 +732,8 @@ nrg rollback shop --host web2                      # one host
 nrg rollback shop --image ghcr.io/acme/shop:v41    # a specific image
 nrg --dest staging rollback shop                   # use the same --dest as the deploy
 ```
+
+Selecting a snapshot leaves the host selection unchanged. For example, `nrg rollback shop --host web1 --to '#3' --dry-run` limits the plan to `web1`. If previous snapshots disagree on image or configuration, specify `--to` or select compatible hosts separately. Each host keeps its current runtime. See [Rolling back](deploy.md#rolling-back) for the checks and options that carry over.
 
 If no hosts are recorded and you gave no `--host`, `nrg` stops with an error. It will not roll back to a mutable `:latest` tag that it saved on its own. An image you pass with `--image` is used as given.
 
@@ -845,7 +844,9 @@ It does not open a shell inside a container. Use [`nrg app exec`](#nrg-app-exec)
 | `.nrg-key.pub` | `nrg secrets init` | The public key. | Yes |
 | `.energize/secrets` | `nrg secrets encrypt` | Encrypted secrets shared by all destinations. | Yes |
 | `.energize/secrets.<dest>` | `nrg secrets encrypt --dest` | Encrypted secrets for one destination. | Yes |
-| `.energize/state.json` | `deploy()` and `state_set` | Version, image, previous image and port of each service. Plus `state.json.bak`. | No |
+| `.energize/state.json` | `deploy()` and `state_set` | Release history, per-host targets, transitions and script state. | No |
+| `.energize/state.json.bak` | State writes | The previous write across all destinations. | No |
+| `.energize/state.json.pre-restore-*` | `nrg restore --apply` | Private copy of the replaced primary, if present. | No |
 | `.energize/audit.log` | `nrg run`, `nrg exec`, `nrg rollback`, `nrg secrets`, `nrg remove`, `nrg lock`, `nrg app`, `nrg setup` (not a dry run) | Who ran what and the result. | No |
 | `.energize/runs.jsonl` | `nrg run`, `nrg exec`, `nrg rollback` | One event per step, for `nrg audit --run`. | No |
 | `.energize/state.lock`, `.energize/state.write.lock` | any live run | Keep two runs from writing state at once. | No |
@@ -891,6 +892,9 @@ if !r.ok { throw "restart failed: " + r.stderr; }
 | `NRG_COMMAND_TIMEOUT_SECS` | How long one command may run, in seconds. Default `600`. A step's `timeout_secs` overrides it. |
 | `NRG_MAX_OUTPUT_BYTES` | The most output `nrg` keeps from one command, per stream. Default 16 MiB. |
 | `NRG_TRACE` | Set it to anything to print a trace of the commands `nrg` runs. Secrets are hidden. |
+| `NRG_STATE_DIR` | Existing absolute private directory for [shared state, backup and locks](safety.md#sharing-deployment-state). Audit logs and secrets stay in the project. |
+| `NRG_STATE_ENCRYPT` | Set to `1` with the project age keys available to [encrypt state and backup](secrets.md#secrets-in-deployment-history) on the next write. |
+| `NRG_SECRET_DEPLOY_WEBHOOK` | Optional webhook URL for deployment and rollback notifications. See [notifications](deploy.md#runtimes-and-notifications). |
 | `NRG_STATE_LOCK` | `nrg` sets this itself so a nested `nrg` can reuse the lock. Do not set it. |
 | `USER` | Your name in the audit log and in lock holder files. |
 | `HOME` | Where `nrg` finds `~/.ssh` and where it stops looking for a project root. |

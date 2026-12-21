@@ -47,7 +47,9 @@ For changes to traffic switching or recovery, run `python3 tests/fleet_e2e.py` a
 - `tests/doc_drift.rs` fails when docs fall behind the code: every new Rhai builtin, public
   stdlib fn or embedded module, and CLI subcommand or `--flag` needs a matching entry in
   `docs/builtins.md`, the stdlib docs or `docs/cli.md` in the same change, and relative links and
-  anchors throughout `docs/` must resolve. The test also parses Rhai examples, previews the first deployment with stubbed SSH, and runs both example rehearsal contracts. Keep those contracts self-contained and local.
+  anchors throughout `docs/` must resolve. Run `cargo test --locked --test doc_drift` to parse examples, preview the
+  starter and [production rollout](docs/examples.md#production-rollout) with stubbed SSH, check
+  plan redaction and run both rehearsal contracts. Keep the examples self-contained and local.
 - Dry-run mode with a `FakeRunner` lets `lib/*.rhai` logic be tested without a real Docker
   daemon or SSH target — prefer testing through it over mocking at a lower level.
 - **Mutation-verify anything that changes conditional logic**: temporarily break the new

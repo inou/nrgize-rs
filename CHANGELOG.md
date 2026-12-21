@@ -8,6 +8,10 @@ The full release notes for each tag live in [`docs/releases/`](docs/releases/).
 
 ## [Unreleased]
 
+### Documentation
+
+- Compare deployment modes, preview a production rollout and [recover interrupted deployments](docs/recovery.md). Clarify per-host rollback, resumable batches and when final verification ends.
+
 ## [0.6.0] - 2026-12-21
 
 See the [release and upgrade guide](docs/releases/v0.6.0.md).

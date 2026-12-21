@@ -42,10 +42,9 @@ pub(super) fn host_runtimes(
     version
 )]
 pub struct Cli {
-    /// Deployment destination: namespaces state and secrets (e.g. staging, production; letters,
-    /// digits, - and _). Accepted before or after the subcommand. Defaults to the unnamespaced
-    /// destination. Not accepted by rehearse. For `rollback` it must match the `--dest` the original
-    /// deploy used, or hosts and `.prev` resolve against an empty namespace.
+    /// Namespace state and secrets by destination (letters, digits, - and _). Accepted before
+    /// or after the subcommand. Use the original deployment destination for service commands.
+    /// Hosts and container names stay unchanged. Unavailable for rehearse and restore.
     #[arg(long, global = true)]
     pub dest: Option<String>,
     #[command(subcommand)]

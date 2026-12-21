@@ -6,7 +6,9 @@ nav_order: 3
 
 # Directory releases
 
-Deploy a build directory, a binary or a tarball without containers, and roll back instantly.
+Deploy a build directory, binary or tarball to one host at a time. Switch a symlink and run your own activation command, or [restart a systemd unit](#systemd). The link changes atomically. The application may need time to restart and become ready.
+
+See [Choosing a deployment mode](guides.md#choosing-a-deployment-mode) if you need to keep an old container serving traffic during startup.
 
 ## A first deploy
 
@@ -81,7 +83,7 @@ flowchart LR
 
 - A release directory is created once and never rebuilt. Deploying a version that already exists fails.
 - `current` is replaced in one atomic step, so nothing ever sees a half-switched link.
-- While a deploy or rollback runs, the lock directory `.nrg-release-lock` blocks a second one on the same host. If a crash leaves it behind, see [Safety and limits](safety.md#known-limits); `nrg lock` does not manage this lock.
+- While a deploy or rollback runs, the lock directory `.nrg-release-lock` blocks a second one on the same host. If a crash leaves it behind, see [release lock recovery](safety.md#release-lock). `nrg lock` only manages container deploy locks.
 - Use a nonempty version containing ASCII letters, digits, `.`, `_` and `-`. The names `.` and `..` are reserved. The root must be an absolute path without a trailing slash, such as `/srv/shop`.
 - An existing `/srv/shop/current` must be a symlink to an absolute path of the form `/srv/shop/releases/<version>`.
 
@@ -170,6 +172,15 @@ By default the SSH account runs `systemctl` on the system manager. Choose `user:
 
 Each switch restarts the unit and requires `systemctl is-active` to succeed. Add a readiness check with retries if the app needs time to start. A failure switches back, restarts and checks the previous release when one exists. A restart can briefly interrupt traffic. Unit provisioning, enablement and migration reversal remain operator responsibilities.
 
+With the release contents staged in `/srv/staged/shop`, preview and ship a new version.
+
+```sh
+nrg run ship v42 --dry-run
+nrg run ship v42
+```
+
+To switch back to a known good version still present in `releases/`, run `nrg run back v41`. These are tasks defined above. For a failed restart, [inspect the unit and current link](recovery.md#directory-and-systemd-releases).
+
 ## Several hosts
 
 Loop over a host list in your own function:
@@ -198,7 +209,7 @@ fn rollback(version) {
 }
 ```
 
-Hosts deploy one after another. If web2 fails, web2 goes back to its previous release, but web1 stays on the new one. There is no all-or-nothing switch across hosts. If you need web1 back too, run `nrg run rollback <previous>`. It switches every host in the list.
+Hosts deploy one after another. If activation on web2 fails, nrg tries to restore its previous release. Web1 stays on the new one. There is no all-or-nothing switch across hosts. If you need web1 back too, run `nrg run rollback <previous>`. It switches every host in the list.
 
 ## Framework defaults
 

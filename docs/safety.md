@@ -13,13 +13,13 @@ This page explains what `nrg` protects you from, how it does it, and what it can
 
 | Mechanism | Protects you from | Limit |
 | --- | --- | --- |
-| State lock | Two `nrg` runs on one machine writing the same project state at once | Local to one machine and one project folder. It does not stop a second machine. |
+| State lock | Concurrent writers using the same project state | Separate checkouts need [shared state](#sharing-deployment-state) and a filesystem that supports cross-machine locks. |
 | Deploy lock | Two machines deploying the same service to the same hosts at once | A lock on each host, per service. It has no expiry, so a crashed run can leave it held. |
 | Release lock | Two directory releases in the same release root at once | One lock per release root on the host. No expiry. |
 | [Transactions](authoring.md#errors-transactions-and-rollback) | A half-finished script that leaves earlier steps in place | Only undoes steps where you wrote an `on_rollback` (your own undo code). That code must be correct. |
 | Secret redaction | Passwords and tokens showing up in logs, plans and errors | Hides exact matches only. A transformed value (base64, hashed) is not caught. |
 | SSH host-key checking | Sending passwords and files to the wrong machine | You must add each host's key to `known_hosts` first. |
-| Dry run | Surprises before a live run | It still reads from your hosts, and it assumes health checks pass. See [Dry run](dry-run.md). |
+| Dry run | Surprises before a live run | Startup checks are simulated. Reads and existing checkpoint checks run live. See [Dry run](dry-run.md). |
 
 ## Where your project lives
 
@@ -34,15 +34,16 @@ The first match is your project root. If nothing matches, the current directory 
 Two rules keep this safe:
 
 - `nrg` never searches above your home directory. It also refuses to use your home directory itself as a root unless a marker is there.
-- A folder chosen because it holds a marker must belong to you and must not be writable by other users. If it is not, `nrg` stops and tells you why. This stops another user from planting an `Energize.rhai` and a marker in a shared folder like `/tmp` and having it run as you. It also means `sudo nrg` against your own checkout is refused when the checkout has a marker such as `.energize/`.
+- On Unix, a folder chosen because it holds a marker must belong to you. nrg rejects world-writable folders, including sticky directories such as `/tmp`. Group-writable folders are accepted, so check who can edit a shared project. Running `sudo nrg` against a checkout you own can fail the ownership check.
 
-Everything `nrg` writes goes in `.energize/`:
+By default, the following files live in `.energize/`.
 
 | File | What it holds |
 | --- | --- |
-| `state.json` | What is deployed: images, versions, hosts, saved configs |
+| `state.json` | Snapshots, host pointers, targets, saved configuration, transition journals and script state |
 | `state.json.bak` | The copy of `state.json` from before the last write |
-| `state.lock`, `state.write.lock` | The local locks (empty files) |
+| `state.json.pre-restore-*` | A private copy of the old primary when applying a restore |
+| `state.lock`, `state.write.lock` | Locks for the selected state directory |
 | `audit.log` | One entry per live `nrg run`, `exec` or `rollback`, plus begin and outcome lines for `setup`, `remove`, `lock`, `app` and `secrets` |
 | `runs.jsonl` | A step-by-step journal of each run |
 | `secrets`, `secrets.<dest>` | Encrypted secrets. This is the only part you commit. |
@@ -89,7 +90,7 @@ A script that runs `nrg` inside itself does not deadlock. The inner `nrg` sees t
 
 A dry run takes no state lock and writes no project state. Commands supplied to `ssh_probe` or read-only preflight checks still run.
 
-The state lock only keeps `nrg` runs on one machine apart. It does not stop someone from editing `state.json` by hand.
+`nrg reconcile --apply` also takes the state lock and host locks. `nrg restore --apply` takes both state locks. Locks coordinate writers using the same files and protocol. Manual edits bypass them.
 
 ### Deploy lock
 
@@ -147,9 +148,9 @@ deploy::deploy(["web1", "web2"], "ghcr.io/acme/shop:v1", "shop", #{
 });
 ```
 
-Do this only if a host has no writable `/tmp`. Without the lock, two deploys can pick the same port or leave the wrong container named `shop-web`.
+Resumable deployments require locks and hold them across all batches, including pauses. `skip_lock` is incompatible with `resume_id`. Without the lock, two deploys can pick the same port or leave the wrong container named `shop-web`.
 
-The lock has no expiry. `nrg` releases it when a deploy fails or you press Ctrl-C once. A second Ctrl-C quits at once and leaves it held. `kill -9`, a crash, a power cut or a lost network connection can also leave it held. The next deploy then refuses to run until you run `nrg lock release shop --host web1 --yes`. An expiry could let two deploys run together on a slow but healthy host, which is worse than clearing a lock by hand.
+The lock has no expiry. `nrg` releases it when a deploy fails or you press Ctrl-C once. A second Ctrl-C quits at once and leaves it held. `kill -9`, a crash, a power cut or a lost network connection can also leave it held. The next deploy then refuses to run. [Confirm the owner has stopped](recovery.md#held-lock) before releasing a stale lock. An expiry could let two deploys run together on a slow but healthy host, which is worse than clearing a lock by hand.
 
 ### Release lock
 
@@ -177,9 +178,7 @@ Run `nrg restore` to validate the previous write. Pause deployments before using
 
 An unsupported file format stops the run. Upgrade all controllers together. Older writers can change the compatibility keys without advancing per-host history. Before the first upgrade, confirm the fleet agrees with the recorded current and previous images. Older state cannot reconstruct earlier host differences.
 
-**The state file can contain secrets in plain text.** After each deploy, `deploy()` saves the full config under the key `<service>.config`, and the previous one under `<service>.prev_config`. If you passed a secret into `envs` with `reveal(secret("..."))`, the real value is saved. `rollback()` needs it to start the old container with the same settings.
-
-Retained snapshots in `<service>.history` can contain those values too. Use [secret references and age encryption](secrets.md#secrets-in-deployment-history) to protect state. File mode `0600` limits local access. Secure every copy you make.
+**The state file can contain plaintext secrets.** Application `envs` entries passed as `secret("NAME")` retain the name and resolve the current value on rollback. A value converted to text with `reveal` can remain in `<service>.config`, `<service>.prev_config` and `<service>.history`. Protect older snapshots and every copy of the files. See [secret references and age encryption](secrets.md#secrets-in-deployment-history).
 
 - Never commit `.energize/`, apart from the encrypted secrets files.
 - Do not upload `.energize/` as a CI artifact.
@@ -305,23 +304,24 @@ The limits apply to `ssh_exec`, `local_exec`, steps, and the standard library ca
   | `pre_deploy_version` | The config for `deploy()`. Prints the database schema version; run in a throwaway container of the new image before and after `pre_deploy`. The last word on the last nonempty line of stdout must start with a letter or digit, contain a digit and match `[A-Za-z0-9._:+-]{1,128}`. |
   | `pre_deploy_undo` | The config for `deploy()`. Undoes `pre_deploy` (for example `bin/rails db:rollback`) in a throwaway container of the new image, if a later step fails and every host was restored, or on a rollback that asks for it. |
   | `pre_deploy_cmd` | The config for `deploy()`. Runs on each host before the switch. |
-  | `post_deploy_cmd` | The config for `deploy()`. Runs on each host after the switch. |
+  | `post_deploy_cmd` | Runs on each host after commit. |
+  | `batch_check`, `metric.command`, `verification.command` | Run over SSH on hosts already receiving traffic. Use read-only checks with their own timeouts. |
 
   Build these only from text you wrote. Never build them from a webhook body, a pull request title or any other outside input. Do not put secrets in them. Pass secrets through `envs` or `ssh_exec_stdin`. If you must include a value, wrap it in `sh_quote` first.
-- **Secret redaction is exact-match.** Secrets are replaced with `***` in printed output, errors, plans, logs, and the audit files. A secret that your script changed first (base64, hashed, split across lines) is not recognised. A secret shorter than 6 characters is refused by `secret()`. `reveal()` gives you the plain text, and from then on it is up to you.
+- **Secret redaction is exact-match.** nrg redacts known values in script output, errors, plans and audit entries. Treat streamed application logs as sensitive. A secret that your script changed first (base64, hashed, split across lines) is not recognised. A secret shorter than 6 characters is refused by `secret()`. `reveal()` gives you the plain text, and from then on it is up to you.
 
 ## Known limits
 
-What `nrg` does not do:
+Use [Recovery](recovery.md) to decide when to retry, reconcile, roll back or restore state.
 
 - **Resumable deployments commit per batch.** Earlier batches survive a later failure. A retry verifies each saved checkpoint and blocks on unresolved transitions. See [resumable batches](deploy.md#resumable-batches).
 - **Rollback depends on retained images.** `nrg rollback` selects the previous release per host. Use `nrg history` and `--to` for older snapshots, or supply an explicit image with `--image`. By default the database and volume data stay as they are. [Rollback with `--undo-pre-deploy`](deploy.md#undoing-the-migration) can run a saved migration undo after the container rollback. It cannot restore lost volume data.
 - **`--dest` separates state, not containers.** `--dest staging` keeps its own state and secrets, but the container is always named `<service>-web`. Two destinations on one host would replace each other. Give each destination its own hosts.
 - **`http_*` calls are not under the command time limit.** `http_get` and the others have their own timeout, 30 seconds by default, and nothing stops a script from retrying them for longer. They also do not follow redirects. A redirect is returned as the answer.
-- **Interrupted runs do not resume.** `nrg` never continues a run on its own. After a crash, a Ctrl-C or a lost connection, run `nrg audit --incomplete` and `nrg status shop`, work out where the run stopped, and only then retry.
-- **Interrupted cutovers need you.** If a traffic switch is cut off or its result is unclear, `nrg` keeps the new container and a record of the switch (`<service>.transition.<host>` in the state file). The next deploy to that host refuses to run until you check which version is live and clear the record. Run `nrg reconcile shop --host web1` to inspect it and add `--apply` to clear a verified record. Only use `nrg remove shop --host web1 --yes --purge-state` if you also intend to remove the container and its saved deployment records.
-- **A fleet can end up mixed.** A rolling deploy across several hosts undoes itself if it fails, but if the control machine dies or the network drops half way, some hosts can run the new image and some the old one. Run `nrg status shop` to see which.
-- **Transactions are only as good as your undo code.** `transaction()` runs your `on_rollback` code in reverse order after a failure, and carries on if one of them fails. Steps without an `on_rollback` are not undone. Ctrl-C is checked between operations, not in the middle of one.
+- **Retries are explicit.** After a crash, Ctrl-C or lost connection, inspect `nrg audit --incomplete` and `nrg status shop`. Rerun a resumable task with the original ID only after resolving [pending switches](recovery.md#interrupted-switch).
+- **Rollback is best effort.** A failed pre-commit check triggers undo for the active transaction. Uncertain routing can leave both containers running. State publication and cleanup happen after the transaction ends. A failed write or cleanup warning needs a live check, even if traffic appears healthy.
+- **Verification ends at commit.** Optional [verification](deploy.md#final-verification) keeps old containers available during the check. A later incident needs an explicit response. Use `nrg status shop --check` for a point-in-time comparison and test application requests separately.
+- **Transactions are only as good as your undo code.** `transaction()` runs your `on_rollback` code in reverse order after a failure, and carries on if one of them fails. Steps without an `on_rollback` are not undone. Ctrl-C can interrupt SSH before the remote outcome is known.
 - **`docker_cleanup` works on the whole host.** It runs `container prune -f` and `image prune -f`: it removes all stopped containers and all dangling images on the host, for every service. Call it only where that is acceptable.
 - **A dry run does not prove a deploy will work.** It reads from your hosts but does not check disk space, permissions or the network path for a real transfer. See [Dry run](dry-run.md) and [Testing a deploy](rehearsal.md).
 

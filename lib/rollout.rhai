@@ -90,7 +90,7 @@ private fn unrestored_flag(service, host) {
 // Rolls ONE host forward: starts the NEW container, waits for health, registers
 // the rollback compensations, then switches the proxy. The OLD container is
 // LEFT RUNNING under its canonical name — the post-commit pass retires it once
-// the whole fleet is up.
+// the fleet or resumable batch has committed.
 //
 //   cfg: #{ version, container_port, envs, volumes, health_path,
 //           health_attempts, health_interval, health_consecutive, health_timeout,
