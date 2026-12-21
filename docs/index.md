@@ -4,26 +4,33 @@ nav_order: 1
 permalink: /
 ---
 
-# Energize (`nrg`)
-{: .fs-9 }
+<div class="nrg-intro" markdown="1">
 
-You write your deploy script in Rhai, on your machine. Each function in `Energize.rhai` is a task, and you run one with `nrg run <task>`.
-`nrg` connects over SSH without an agent. [Choose a deployment mode](guides.md#choosing-a-deployment-mode) for rolling container updates behind Caddy, resumable batches, or directory releases with optional systemd restarts.
-{: .fs-6 .fw-300 }
+# Energize
+{: #energize-nrg }
 
-```mermaid
-flowchart LR
-    A["Energize.rhai"] --> B["nrg run ship<br/>(your machine)"]
-    B -- "docker push" --> R["Registry<br/>ghcr.io"]
-    B -- ssh --> C["web1<br/>Docker + Caddy"]
-    B -- ssh --> D["web2<br/>Docker + Caddy"]
-    R -- pull --> C
-    R -- pull --> D
-```
+[v0.6.0](releases/v0.6.0.md){: .nrg-version aria-label="Release notes for version 0.6.0" }
+
+Deploy over SSH with small Rhai scripts. Run `nrg` on your machine. Your servers need no agent.
+{: .nrg-lead }
+
+[Get started](getting-started.md){: .btn .nrg-start }
+[Install nrg](#install){: .nrg-install }
+{: .nrg-actions }
+
+</div>
+
+[Choose a deployment mode](guides.md#choosing-a-deployment-mode) for rolling container updates behind Caddy, resumable batches, or directory releases with optional systemd restarts.
+{: .nrg-modes }
 
 ## A complete deploy
 
-Save this as `Energize.rhai`. It ships the image `ghcr.io/acme/shop` to two hosts and serves it at `shop.example.com`.
+Save this script as `Energize.rhai`. Each function is a task you can call with `nrg run <task>`. Here, `ship` deploys `ghcr.io/acme/shop` to two hosts behind `shop.example.com`.
+
+<div class="nrg-example" markdown="1">
+
+Energize.rhai
+{: .nrg-filename }
 
 ```rhai
 import "std/deploy" as deploy;
@@ -37,6 +44,8 @@ fn ship(tag) {
 }
 ```
 
+</div>
+
 Replace the example values with your hosts, image repository and domain. You need a Dockerfile, registry push access, and SSH and Docker access on each host. Check [host setup](deploy.md#before-the-first-deploy) before the first deployment.
 
 Preview the task, then deploy and check the recorded hosts. The preview reads live hosts over SSH. Run only scripts you trust.
@@ -48,6 +57,16 @@ nrg status shop --check
 ```
 
 The first command marks planned actions `[planned; execution-unverified]`. The live task builds and pushes the image. On each host, Caddy switches traffic once `/up` returns HTTP 200. If a check fails before commit, this example tries to restore every host it switched.
+
+```mermaid
+flowchart LR
+    A["Energize.rhai"] --> B["nrg run ship<br/>(your machine)"]
+    B -- "docker push" --> R["Registry<br/>ghcr.io"]
+    B -- ssh --> C["web1<br/>Docker + Caddy"]
+    B -- ssh --> D["web2<br/>Docker + Caddy"]
+    R -- pull --> C
+    R -- pull --> D
+```
 
 **New in [0.6.0](releases/v0.6.0.md)** — [verify live traffic](deploy.md#final-verification) for a fixed time before commit, [resume a partial rollout](deploy.md#resumable-batches), or [restart a systemd unit](directory-releases.md#systemd). Compare releases with `nrg diff shop` and investigate alerts with `nrg dashboard shop --alerts`.
 

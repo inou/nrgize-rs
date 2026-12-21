@@ -558,3 +558,135 @@ body {
     font-size: 1.45rem !important;
   }
 }
+
+// ---- Documentation home ---------------------------------------------------
+
+.main-content .nrg-intro {
+  position: relative;
+  isolation: isolate;
+  padding-block: 0.75rem;
+
+  &::before {
+    content: "";
+    position: absolute;
+    inset: -1rem;
+    z-index: -1;
+    background: linear-gradient(135deg, transparent 43%, rgba($nrg-muted, 0.08) 50%, transparent 57%) 0 0 / 16px 16px;
+    mask-image: linear-gradient(black 20%, transparent);
+    pointer-events: none;
+
+    // Match the theme's larger content gutter when the sidebar is visible.
+    @media (min-width: 50rem) {
+      inset: -2rem -2rem -1rem;
+    }
+  }
+
+  h1 {
+    display: inline-block;
+    font-size: 4rem !important;
+    letter-spacing: -0.035em;
+    margin: 0;
+  }
+
+  // Keep the release link on the title baseline.
+  h1 + p {
+    display: inline;
+    margin-left: 0.6rem;
+  }
+
+  .nrg-version {
+    font: 500 0.875rem $mono-font-family;
+  }
+
+  .nrg-lead {
+    max-width: 29rem;
+    margin: 1rem 0 1.55rem;
+    color: $nrg-ink;
+    font-size: 1.18rem;
+    line-height: 1.5;
+    text-wrap: balance;
+  }
+
+  .nrg-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem 1.55rem;
+    align-items: center;
+    margin: 0;
+    font-weight: 600;
+  }
+
+  .nrg-start,
+  .nrg-install {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+
+  .nrg-start {
+    gap: 0.9rem;
+    padding: 0.7rem 1.15rem;
+    font-weight: 600;
+    color: $nrg-white;
+    background: $nrg-ink;
+    border-radius: 6px;
+    box-shadow: none;
+
+    &::after {
+      content: "";
+      width: 1.1rem;
+      height: 1.1rem;
+      background: currentColor;
+      clip-path: polygon(0 44%, 76% 44%, 45% 13%, 54% 4%, 100% 50%, 54% 96%, 45% 87%, 76% 56%, 0 56%);
+    }
+
+    &:hover,
+    &:focus-visible {
+      background: $nrg-cobalt;
+    }
+  }
+}
+
+.main-content .nrg-modes {
+  margin: 1.6rem 0 0;
+  text-wrap: pretty;
+
+  + h2 {
+    margin-top: 1.9rem;
+  }
+}
+
+.main-content .nrg-example {
+  margin: 1.2rem 0 1.5rem;
+
+  .nrg-filename {
+    margin: 0;
+    padding: 0.7rem 1.15rem;
+    font: 500 0.82rem $mono-font-family;
+    background: $nrg-ink;
+    color: $nrg-white;
+    border-radius: 8px 8px 0 0;
+    border-bottom: 1px solid $nrg-muted;
+  }
+
+  div.highlight {
+    padding: 0;
+  }
+
+  div.highlighter-rouge,
+  pre:not(.highlight) {
+    margin: 0;
+    border-radius: 0 0 8px 8px;
+  }
+}
+
+@media (max-width: 39.99rem) {
+  .main-content .nrg-intro h1 {
+    font-size: 3rem !important;
+  }
+
+  .main-content .nrg-example pre code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+}
